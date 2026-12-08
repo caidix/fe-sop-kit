@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CODEBUDDY_PROJECT_DIR\"/.codebuddy/hooks/sop-stop-gate.mjs",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}

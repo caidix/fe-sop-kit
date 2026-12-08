@@ -1,0 +1,33 @@
+<!-- SOP-KIT-REPO: https://github.com/caidix/fe-sop-kit -->
+<!-- SOP-KIT-COMMIT: {{KIT_COMMIT}} -->
+<!-- SOP-VERSION: 5.0 -->
+
+# 项目指引
+
+> {{PROJECT_NAME}} —— {{PROJECT_ONELINER}}
+
+## 规则在哪
+
+| 文件 | 加载方式 | 内容 |
+|---|---|---|
+| `.codebuddy/rules/baseline.mdc` | 常驻 | 铁律：色值真源、状态与接口约束 |
+| `.codebuddy/rules/stack.mdc` | 按需 | 技术栈、目录归属、代码风格 |
+| `.codebuddy/rules/debt.mdc` | 按需 | 存量债基线、强制层与 CI 现状 |
+
+**先读 baseline。** 另外两个由 harness 在需要时自动加载。
+
+## 常用命令
+
+{{COMMANDS}}
+
+## 门禁
+
+```bash
+npm run sop:check          # 全部检查
+node scripts/sop-check.mjs # 同上（不依赖 npm）
+```
+
+## 工作方法
+
+通用工作方法（怎么排查、怎么重构、怎么验证）在用户级 `sop-work` Skill，不在本项目里重复。
+**项目约定优先于通用建议。**

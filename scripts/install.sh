@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# fe-sop-kit 互动式安装脚本  v4.5
+# fe-sop-kit 互动式安装脚本  v5.0
 #
 # 自有 Skill（本仓库维护，始终安装）：
-#   - sop-init-frontend  — 提供「初始化 SOP」触发词
-#   - ui-skill-router    — UI / React / Vue Skill 调度器（AI PM）
+#   - sop-work        — 通用工作方法（原则 + 剧本），用户级装一次，所有项目共用
+#   - sop-init        — 项目 SOP 初始化（扫描真实代码 → 生成原生 .mdc 规则）
+#   - sop-verify      — 生成项目验证技能（启动/体检/驱动/证据/清理）
+#   - sop-init-frontend — v4.x 兼容入口（v5.0 起标记为废弃，自动转发到 sop-init）
 #
 # 推荐外部 Skill（按需选择）：
 #   React 生态：npx skills add vercel-labs/agent-skills
@@ -36,8 +38,10 @@ KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # 自有 Skill（v3.2：vue-best-practices 和 react-best-practices 均已废弃，由官方 Skill 替代）
 SELF_SKILLS=(
+  "sop-work"
+  "sop-init"
+  "sop-verify"
   "sop-init-frontend"
-  "ui-skill-router"
 )
 
 # 推荐外部 Skill 安装命令
@@ -51,7 +55,7 @@ VUE_SKILL_CMD="npx skills add vuejs-ai/skills"
 write_kit_source() {
   local skill_dir="$1"
   local version commit repo
-  version="$(grep -oE 'SOP-VERSION: [0-9.]+' "$KIT_DIR/skills/sop-init-frontend/SKILL.md" 2>/dev/null | head -1 | awk '{print $2}')"
+  version="$(grep -rhoE 'SOP-VERSION: [0-9.]+' "$KIT_DIR"/skills/*/SKILL.md 2>/dev/null | head -1 | awk '{print $2}')"
   commit="$(git -C "$KIT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
   repo="$(git -C "$KIT_DIR" config --get remote.origin.url 2>/dev/null || echo unknown)"
   [ -z "$version" ] && version="unknown"
@@ -94,13 +98,16 @@ install_to() {
     echo "  ✓ $skill"
   done
 
-  # 溯源信息只对 sop-init-frontend 有意义（它是唯一会向项目写入 SOP-VERSION/COMMIT 的 Skill）。
+  # 溯源信息：sop-init 与 sop-init-frontend 都会向项目写入 SOP-VERSION/COMMIT，
+  # 需要 kit-source.json 才能支持「比对远端 commit 判断是否有新版本」。
   # 源目录与目标目录相同时跳过，避免在 kit 仓库里生成脏文件。
-  local installed_sop="$skills_dir/sop-init-frontend"
-  if [[ -d "$installed_sop" && "$installed_sop" != "$KIT_DIR/skills/sop-init-frontend" ]]; then
-    write_kit_source "$installed_sop"
-    echo "    ↳ kit 溯源：$(cat "$installed_sop/kit-source.json" 2>/dev/null | tr -d '\n' | sed 's/  */ /g' | cut -c1-120)"
-  fi
+  for skill in "sop-init" "sop-init-frontend"; do
+    local installed_sop="$skills_dir/$skill"
+    if [[ -d "$installed_sop" && "$installed_sop" != "$KIT_DIR/skills/$skill" ]]; then
+      write_kit_source "$installed_sop"
+      echo "    ↳ $skill 溯源：$(cat "$installed_sop/kit-source.json" 2>/dev/null | tr -d '\n' | sed 's/  */ /g' | cut -c1-110)"
+    fi
+  done
 
   echo "✅ 自有 Skill 已安装到 $skills_dir"
 }
@@ -281,5 +288,7 @@ echo "      （Skill 是用户级安装，升级一次所有项目通用）"
 echo ""
 echo "   💡 未在本机安装 Skill 的同事，也能升级项目内的 SOP："
 echo "      git clone --depth 1 https://github.com/caidix/fe-sop-kit.git <临时目录>"
-echo "      然后按 <临时目录>/skills/sop-init-frontend/templates/ai-context/sop-upgrade.md.template"
-echo "      的流程执行（项目内的 ai-context/sop-upgrade.md 已写明该流程）。"
+echo "      然后执行："
+echo "        node <临时目录>/skills/sop-init/scripts/migrate-v4-to-v5.mjs --dry-run"
+echo "        node <临时目录>/skills/sop-init/scripts/migrate-v4-to-v5.mjs"
+echo "      （项目内的 ai-context/sop-upgrade.md 也有该流程说明）"
