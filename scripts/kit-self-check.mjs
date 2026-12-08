@@ -387,17 +387,22 @@ resetRules();
   const cssWithExtra = cssOrig + "\n.d { color: #123456; }\n";
   writeFileSync(cssPath, cssWithExtra, "utf8");
   const withNew = JSON.parse(run(process.execPath, [projectChecker, "--json"], { cwd: sandbox }).stdout || "{}");
-  if (!(withNew.warns || []).some((w) => /比基线多/.test(w))) {
-    fail("新增违规未触发「比基线多」告警");
+  // 新增必须判 FAIL，不能只是 WARN。
+  // README 承诺「只挡新增，不挡存量」——若新增只是 WARN，
+  // 它就会被接受，这正是 v4「WARN 属已知接受项」的病根。
+  // 基线机制的全部意义就是让「新增」可精确识别并拦住。
+  const newFails = (withNew.fails || []).filter((f) => /比基线多/.test(f));
+  if (!newFails.length) {
+    fail("新增违规未触发「比基线多」——且必须判 FAIL 而非 WARN（否则会被接受，等于没有门禁）");
   } else ok();
 
   // 单向棘轮：新增时基线**不得**自动上调。
   // 自动上调 = 自动把新增接受为存量 = 门禁自我解除武装，
-  // 这正是 v4「告警被接受 → 等于没告警」的病根。
+  // 这正是 v4「告警被接受 → 等于没有告警」的病根。
   const baseAfterUp = readJSON(join(sandbox, ".sop", "baseline.json")) || {};
   const baseTotal = Number(baseAfterUp.totalColorCount);
-  const curTotal = Number((withNew.metrics || {}).colorCurrent);
-  if (curTotal > baseTotal && baseTotal !== Number((withNew.metrics || {}).colorBaseline)) {
+  const curTotal = Number((withNew.metrics || {}).totalColorCountCurrent);
+  if (curTotal > baseTotal && baseTotal !== Number((withNew.metrics || {}).totalColorCountBaseline)) {
     fail("新增违规后基线被自动上调——自动接受新增等于门禁失效");
   } else if (baseTotal > curTotal) {
     fail("基线被自动下调但当前并未下降——棘轮方向反了");
@@ -425,7 +430,7 @@ resetRules();
   const convergeRes = JSON.parse(convergeRun.stdout || "{}");
   const baseAfter = readJSON(join(sandbox, ".sop", "baseline.json")) || {};
   const totalAfter = Number(baseAfter.totalColorCount);
-  if (!(convergeRes.metrics || {}).colorBaselineConverged) {
+  if (!(convergeRes.metrics || {}).baselineConverged) {
     fail(`存量下降后基线未自动收敛（${totalBefore} → ${totalAfter}）——README 承诺的「低于基线自动收敛」未实现`);
   } else ok();
   if (!(totalAfter < totalBefore)) {
@@ -667,6 +672,39 @@ resetRules();
   }
 
   rmSync(dirRuleDir, { recursive: true, force: true });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 9b. CI 命令不得用 --strict
+//
+// 为什么这条要断言：
+//   v5 的分层是「存量不阻断，新增才阻断」——新增已经判 FAIL，
+//   CI 用默认模式就能拦住回归。
+//   而 --strict 会把「能力缺失」类（强制层未接入、验证技能缺失、
+//   CI/hook 未接入）也变成阻断。这些是「还没搭建」的一次性工作，
+//   在团队动手之前就红屏 —— 唯一出路是关掉检查，
+//   回到 v4「没人跑检查」。air-chat 实测：--strict 退出码 1，流水线永远红。
+//
+//   所以「CI 该用什么命令」不是文档措辞问题，是会导致检查被关掉的结构问题。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const ciCmdSources = [
+    "README.md",
+    "skills/sop-init/SKILL.md",
+    "skills/sop-init/scripts/gen-rules.mjs",
+    "skills/sop-init/scripts/migrate-v4-to-v5.mjs",
+  ];
+  for (const rel of ciCmdSources) {
+    const t = readText(join(kitDir, rel)) || "";
+    // 只看「作为 CI 命令推荐」的写法：sop:check script / CI 用
+    const asCiCmd = t.split("\n").filter((line) =>
+      /sop:check"?\s*:\s*"[^"]*--strict/.test(line) ||
+      /sop-check\.mjs --strict\s*#.*CI/.test(line)
+    );
+    if (asCiCmd.length) {
+      fail(`${rel} 仍把 --strict 作为 CI 命令推荐：${asCiCmd[0].trim().slice(0, 80)}——会让「能力缺失」类阻断，团队动手前就红屏，只能关掉检查`);
+    } else ok();
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

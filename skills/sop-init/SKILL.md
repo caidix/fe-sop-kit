@@ -83,8 +83,13 @@ cp <kit>/skills/sop-init/scripts/lib/scan-lib.mjs <project>/scripts/lib/
 然后在 `package.json` 加：
 
 ```json
-{ "scripts": { "sop:check": "node scripts/sop-check.mjs --strict" } }
+{ "scripts": { "sop:check": "node scripts/sop-check.mjs" } }
 ```
+
+**CI 用默认模式，不要加 `--strict`。** 新增回归已经判 FAIL，默认模式就能拦住。
+`--strict` 会把「能力缺失」类（强制层未接入、验证技能缺失）也变成阻断——
+那是「还没搭建」的一次性工作，在团队动手之前就红屏，只会逼他们关掉检查。
+存量清干净、能力补齐后再收紧。
 
 并接进 CI。**检查不被自动执行等于没有检查**——这是 v4.x 最大的断裂。
 

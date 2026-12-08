@@ -13,10 +13,18 @@
 //   3. 零匹配必须出声。检查静默跳过比检查报错更危险——它看起来像"没问题"。
 //
 // 用法：
-//   node scripts/sop-check.mjs            # 人看
-//   node scripts/sop-check.mjs --strict   # 有 WARN 也失败（CI 用）
+//   node scripts/sop-check.mjs            # 人看 / CI 用（FAIL 阻断，WARN 不阻断）
+//   node scripts/sop-check.mjs --strict   # 连 WARN 也失败（存量清干净后再用）
 //   node scripts/sop-check.mjs --json     # 机器读
 //   node scripts/sop-check.mjs --refresh  # 刷新存量基线到当前值
+//
+// 为什么 CI 默认用「非 strict」：
+//   v5 的分层是「存量不阻断，新增才阻断」——新增已经判 FAIL，
+//   所以 CI 用默认模式就能拦住回归，不需要 --strict。
+//   而 --strict 会把「能力缺失」类（强制层未接入、验证技能缺失）
+//   也变成阻断——这些是「还没搭建」的一次性工作，
+//   在团队动手之前就红屏，只会逼他们关掉检查。回到 v4「没人跑检查」。
+//   存量清干净、能力补齐之后，再用 --strict 把标准收紧。
 // ==============================================================================
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from "fs";
@@ -83,6 +91,19 @@ const checks = (projectCfg.checks && typeof projectCfg.checks === "object") ? pr
 const budgetsCfg = (projectCfg.budgets && typeof projectCfg.budgets === "object") ? projectCfg.budgets : null;
 const budgetsOff = projectCfg.budgets === false;
 const budget = (k, d) => (budgetsCfg && Number.isFinite(budgetsCfg[k]) ? budgetsCfg[k] : d);
+
+// 「能力缺失」类告警的级别。
+//
+// 这类项（强制层未接入、验证技能缺失、CI 未接入、hook 未接入）
+// 性质是「还没搭建」，不是「代码里的坏东西」。它们和存量债不同：
+//   存量债 → 有基线豁免，永远不阻断；
+//   能力缺失 → 一次性搭建，搭建完就没了。
+//
+// 所以默认 WARN（别让团队在动手之前就被红屏挡住），
+// 但可以通过 sop.config.json 的 checks.enforceAsFail 升级为 FAIL——
+// 适合「已经搭好了，现在要卡住」的阶段。
+const enforceAsFail = checks.enforceAsFail === true;
+const capabilityIssue = (m) => { if (enforceAsFail) fail(m); else warn(m); };
 
 const BUDGETS = {
   entryMaxChars: budget("entryMaxChars", 3000),
@@ -385,7 +406,23 @@ if (checks.hardcodedColor !== false) {
   metrics.colorStyle = debt.style.length;
 }
 
-// console / any
+// console / any / 超长文件
+//
+// 这三项与色值一样，都是**可量化的存量**。
+// 关键判断：它们必须和色值走同一套基线机制。
+//
+// 曾经的假设是「数量少、清理快，不值得开豁免口子」——
+// 但 air-chat 实测 console 84 处、any 49 处，一点都不少，
+// 而且 any 的清理需要逐处改类型，远不是「清理快」。
+// 于是 --strict 下这些存量全部阻断 → CI 永远红 →
+// 团队只能关掉检查 → 回到 v4「检查形同虚设」。
+//
+// 这违背了门禁自己的第一原则：
+//   「存量债一律 WARN：存量债阻断会让 agent 永远卡住，
+//     最终团队关掉检查，那是回到没人跑检查的状态，比有检查但吵更糟。」
+//
+// 所以：基线制必须覆盖全部可量化存量。
+// 这里的 warn 全部延后到第 10 节（基线对比），此处只记录数值。
 if (checks.consoleLog !== false) {
   let n = 0;
   const re = /\bconsole\.(log|debug|info|warn)\s*\(/;
@@ -397,7 +434,6 @@ if (checks.consoleLog !== false) {
     }
   }
   metrics.consoleCount = n;
-  if (n) warn(`[代码熵] console 残留 ${n} 处——提交前用统一 logger 或移除。`);
 }
 if (checks.anyType !== false) {
   let n = 0;
@@ -410,10 +446,10 @@ if (checks.anyType !== false) {
     }
   }
   metrics.anyCount = n;
-  if (n) warn(`[代码熵] any 类型 ${n} 处——用具体类型或 unknown + 收窄替代。`);
 }
 
 // 超长文件
+let oversizedList = [];
 if (checks.maxFileLines !== false) {
   const maxLines = Number.isFinite(projectCfg.maxFileLines) ? projectCfg.maxFileLines : 300;
   const big = [];
@@ -421,8 +457,8 @@ if (checks.maxFileLines !== false) {
     const lines = readText(p).split(/\r?\n/).length;
     if (lines > maxLines) big.push(`${r}(${lines}行)`);
   }
+  oversizedList = big;
   metrics.oversizedCount = big.length;
-  if (big.length) warn(`[代码熵] 超长文件 ${big.length} 个：${big.slice(0, 5).join("、")}——超过 ${maxLines} 行应拆分。`);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -454,7 +490,7 @@ metrics.enforcement = { eslintBoundary, depCruiser, stylelint };
 
 const hasAnyEnforcement = !!(eslintBoundary || depCruiser || stylelint);
 if (!hasAnyEnforcement && checks.requireEnforcement !== false) {
-  warn("[强制层] 未检测到任何机器强制层（ESLint 边界 / dependency-cruiser / stylelint）——规则只靠人读，AI 写错不会被拦住。至少接入 ESLint 边界规则。");
+  capabilityIssue("[强制层] 未检测到任何机器强制层（ESLint 边界 / dependency-cruiser / stylelint）——规则只靠人读，AI 写错不会被拦住。至少接入 ESLint 边界规则。");
 }
 
 // CI 接入
@@ -479,9 +515,9 @@ metrics.ciHasSopCheck = ciHasCheck;
 metrics.hasPkgSopScript = hasPkgScript;
 
 if (ciFiles.length === 0) {
-  warn("[CI] 未检测到任何 CI 配置——门禁不会被自动执行，检查只在你手动跑时才有意义。");
+  capabilityIssue("[CI] 未检测到任何 CI 配置——门禁不会被自动执行，检查只在你手动跑时才有意义。");
 } else if (!ciHasCheck && !hasPkgScript) {
-  warn(`[CI] 检测到 ${ciFiles.length} 个 CI 配置，但都没有接入 sop-check——存量债会无声上涨。`);
+  capabilityIssue(`[CI] 检测到 ${ciFiles.length} 个 CI 配置，但都没有接入 sop-check——存量债会无声上涨。`);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -493,10 +529,10 @@ if (existsSync(settingsPath)) {
   const hasStopHook = !!(s && s.hooks && Array.isArray(s.hooks.Stop) && s.hooks.Stop.length);
   metrics.hasStopHook = hasStopHook;
   if (!hasStopHook && checks.requireHook !== false) {
-    warn("[门禁接入] .codebuddy/settings.json 里没有 Stop hook——AI 宣布「完成」时不会过门禁。把 templates/settings.json.template 合进去。");
+    capabilityIssue("[门禁接入] .codebuddy/settings.json 里没有 Stop hook——AI 宣布「完成」时不会过门禁。把 templates/settings.json.template 合进去。");
   }
 } else if (checks.requireHook !== false) {
-  warn("[门禁接入] 没有 .codebuddy/settings.json——门禁不会被自动触发。");
+  capabilityIssue("[门禁接入] 没有 .codebuddy/settings.json——门禁不会被自动触发。");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -509,7 +545,7 @@ if (existsSync(verifySkillsDir)) {
 }
 metrics.hasVerifySkill = hasVerifySkill;
 if (!hasVerifySkill && checks.requireVerify !== false) {
-  warn("[验证能力] 没有 verify-* 验证技能——「编译通过」会被当成「功能可用」。没有验证手段时，至少要求每次交付贴出真实运行输出。");
+  capabilityIssue("[验证能力] 没有 verify-* 验证技能——「编译通过」会被当成「功能可用」。没有验证手段时，至少要求每次交付贴出真实运行输出。");
 }
 
 // ── 10. 存量基线 ────────────────────────────────────────────────────────────
@@ -524,8 +560,20 @@ if (!hasVerifySkill && checks.requireVerify !== false) {
 //   涨到 134 处 → 告警「比基线多 1 处」（新增即回归）
 //   降到 120 处 → 自动收敛基线
 //
-// 基线只管**可量化的存量**（色值数量）。console/any/超长文件这些
-// 在 --strict 下仍然告警——它们数量少、清理快，不值得为它们开豁免口子。
+// 基线覆盖**全部可量化存量**：色值 / console / any / 超长文件。
+//
+// 为什么必须全覆盖（而不是只管色值）：
+//   曾经的假设是「console/any 数量少、清理快，不值得开豁免口子」——
+//   但 air-chat 实测 console 84 处、any 49 处，一点都不少，
+//   而且 any 的清理要逐处改类型，远不是「清理快」。
+//   结果 --strict 下这些存量全部阻断 → CI 永远红 →
+//   团队只能关掉检查 → 回到 v4「检查形同虚设」。
+//   这违背门禁自己的第一原则：
+//     「存量债一律 WARN：存量债阻断会让 agent 永远卡住，
+//       最终团队关掉检查，那是回到没人跑检查的状态，比有检查但吵更糟。」
+//
+// 不进基线的项：强制层缺失、验证能力缺失、CI 未接入——
+//   这些不是「存量数字」，是「还没做」，无法用数字豁免。
 const baselinePath = join(cwd, ".sop", "baseline.json");
 const baseline = readJSON(baselinePath);
 const limit2 = Number.isFinite(projectCfg.maxWarningsPerCheck) ? projectCfg.maxWarningsPerCheck : 5;
@@ -541,79 +589,187 @@ const limit2 = Number.isFinite(projectCfg.maxWarningsPerCheck) ? projectCfg.maxW
 // 全局 core.excludesFile），不自己解析 .gitignore——漏判的后果正是这里要防的。
 const baselineIgnored = isGitIgnored(baselinePath);
 if (baselineIgnored) {
-  fail("[存量债] .sop/baseline.json 被 .gitignore 忽略了——基线是团队共享的存量契约，不是本地缓存。它不入库，CI 全新检出就拿不到基线，所有存量裸报（air-chat 实测 133 处），--strict 永远红，团队最终只能关掉检查。请在 .gitignore 里排除该文件（.sop/scan.json 可以继续忽略）。");
+  fail("[存量债] .sop/baseline.json 被 .gitignore 忽略了——基线是团队共享的存量契约，不是本地缓存。它不入库，CI 全新检出就拿不到基线，所有存量裸报（air-chat 实测 133 处色值 + 84 处 console + 49 处 any），--strict 永远红，团队最终只能关掉检查。请在 .gitignore 里排除该文件（.sop/scan.json 可以继续忽略）。");
   metrics.baselineIgnored = true;
 }
 
-if (baseline && Number.isFinite(baseline.totalColorCount)) {
-  // 色值检查被关闭（checks.hardcodedColor === false）时 colorDebtNow 为 null，
-  // 此时 current 会算成 0，看起来像"存量清零了"——那是假信号，不是事实。
-  // 护栏：拿不到扫描结果就不动基线。
-  const canCompare = colorDebtNow !== null;
-  const current = canCompare ? colorDebtNow.total : baseline.totalColorCount;
-  const delta = current - baseline.totalColorCount;
-  metrics.colorBaseline = baseline.totalColorCount;
-  metrics.colorCurrent = current;
-  metrics.colorDelta = delta;
-
-  if (!canCompare) {
-    // 色值检查未启用/未产出结果 → 基线保持原样，不做比较也不收敛。
-  } else if (delta > 0) {
-    // 超过基线 → 只报新增部分，存量不重复刷屏
-    warn(`[存量债] 硬编码色值比基线多 ${delta} 处（基线 ${baseline.totalColorCount} → 当前 ${current}）——新增同类问题算回归，请改用 token。`);
-    if (colorDebtNow) {
-      const codeVals = [...new Set(colorDebtNow.code.map((h) => h.val))].slice(0, limit2);
-      const styleVals = [...new Set(colorDebtNow.style.map((h) => h.val))].slice(0, limit2);
-      if (codeVals.length) warn(`  ↳ 代码层 ${colorDebtNow.code.length} 处：${codeVals.join("、")}`);
-      if (styleVals.length) warn(`  ↳ 样式层 ${colorDebtNow.style.length} 处：${styleVals.join("、")}`);
-    }
-    // 基线**不上调**。
-    // 上调 = 把新增当作存量接受掉 = v4「告警被接受 → 等于没告警」的病根。
-    // 想下调基线以容纳新增，必须显式 --refresh（人工确认过）。
-  } else if (delta < 0) {
-    // 存量下降 → 自动收敛基线（单向棘轮）。
-    //
-    // 为什么必须自动：README 承诺「低于基线 → 自动收敛基线」。
-    // 如果不自动，团队清理了 13 处色值后，基线仍卡在旧数字——
-    // 于是他们再写 13 处，门禁依然不报。清理成果被抵消，
-    // 基线变成一个只能涨不能落的死数字。
-    //
-    // 为什么只降不升：自动上调 = 自动接受新增 = 门禁自我解除武装。
-    // 所以收敛是单向的：下降自动发生，上升必须人工 --refresh。
-    try {
-      const dir = join(cwd, ".sop");
-      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      const next = {
-        ...baseline,
-        totalColorCount: current,
-        // 三个字段同步收敛——只改 total 会让 style/code 两个字段
-        // 永远停在旧值，基线内部自相矛盾（total 降了但分项没降）。
-        styleColorCount: colorDebtNow.style.length,
-        codeColorCount: colorDebtNow.code.length,
-        refreshedAt: new Date().toISOString(),
-        convergedFrom: baseline.totalColorCount,
-      };
-      writeFileSync(baselinePath, JSON.stringify(next, null, 2), "utf8");
-      metrics.colorBaselineConverged = true;
-    } catch (e) {
-      warn(`无法收敛基线：${e.message}`);
-    }
-  }
-  // delta === 0 → 在基线内，不告警也不动基线（这就是「存量不阻断」）。
+// ── 基线指标表 ──────────────────────────────────────────────────────────────
+// 每个可量化存量一项。key = 基线文件里的字段名，value = 当前值与提示语。
+// 统一在这里定义，保证「建立基线 / 对比 / 收敛」三处口径完全一致。
+function buildMetrics() {
+  return [
+    {
+      key: "totalColorCount",
+      label: "硬编码色值",
+      unit: "处",
+      current: colorDebtNow ? colorDebtNow.total : null,
+      hint: "改用设计 token；同一色值出现 ≥2 次必须提升为 token。",
+      detail: () => {
+        if (!colorDebtNow) return [];
+        const out = [];
+        const codeVals = [...new Set(colorDebtNow.code.map((h) => h.val))].slice(0, limit2);
+        const styleVals = [...new Set(colorDebtNow.style.map((h) => h.val))].slice(0, limit2);
+        if (codeVals.length) out.push(`代码层 ${colorDebtNow.code.length} 处：${codeVals.join("、")}`);
+        if (styleVals.length) out.push(`样式层 ${colorDebtNow.style.length} 处：${styleVals.join("、")}`);
+        return out;
+      },
+    },
+    {
+      key: "consoleCount",
+      label: "console 残留",
+      unit: "处",
+      current: checks.consoleLog !== false ? metrics.consoleCount : null,
+      hint: "提交前用统一 logger 或移除。",
+      detail: () => [],
+    },
+    {
+      key: "anyCount",
+      label: "any 类型",
+      unit: "处",
+      current: checks.anyType !== false ? metrics.anyCount : null,
+      hint: "用具体类型或 unknown + 收窄替代。",
+      detail: () => [],
+    },
+    {
+      key: "oversizedCount",
+      label: "超长文件",
+      unit: "个",
+      current: checks.maxFileLines !== false ? metrics.oversizedCount : null,
+      hint: "超过行数上限应拆分。",
+      detail: () => oversizedList.slice(0, limit2).map((x) => `  ↳ ${x}`),
+    },
+  ];
 }
- else {
-  // 没有基线 → 照常报色值，并提示建立基线
+const baseMetrics = buildMetrics();
+
+// 旧基线兼容：只有 totalColorCount 的老格式也能用，
+// 其余指标按「无基线」处理（首次跑会提示建立，不算回归）。
+function readBaselineValue(key) {
+  const v = baseline ? baseline[key] : undefined;
+  return Number.isFinite(v) ? v : null;
+}
+
+// ── 无基线分支 ──────────────────────────────────────────────────────────────
+const hasBaseline = !!baseline && baseMetrics.some((m) => readBaselineValue(m.key) !== null);
+
+if (!hasBaseline) {
+  // 没有基线 → 照常报出所有可量化存量，并提示建立基线。
   if (colorDebtNow) {
     const codeVals = [...new Set(colorDebtNow.code.map((h) => h.val))].slice(0, limit2);
     const styleVals = [...new Set(colorDebtNow.style.map((h) => h.val))].slice(0, limit2);
     if (colorDebtNow.code.length) warn(`[代码熵] 硬编码颜色字面量 ${colorDebtNow.code.length} 处：${codeVals.join("、")}——改用设计 token；同一色值出现 ≥2 次必须提升为 token。`);
     if (colorDebtNow.style.length) warn(`[样式层] 硬编码颜色 ${colorDebtNow.style.length} 处：${styleVals.join("、")}——样式文件里不要写死颜色，改用 var(--token)。`);
   }
-  if (checks.requireBaseline !== false) {
-    // 入库检查已在上面独立做过（baselineIgnored），
-    // 这里只处理「确实没有基线」的情况——本地还没建，正常。
-    if (!baselineIgnored) {
-      warn("[存量债] 没有基线文件（.sop/baseline.json）——无法区分「存量」与「新增」。跑 `node scripts/sop-check.mjs --refresh` 建立基线，之后只报新增。");
+  if (checks.consoleLog !== false && metrics.consoleCount) {
+    warn(`[代码熵] console 残留 ${metrics.consoleCount} 处——提交前用统一 logger 或移除。`);
+  }
+  if (checks.anyType !== false && metrics.anyCount) {
+    warn(`[代码熵] any 类型 ${metrics.anyCount} 处——用具体类型或 unknown + 收窄替代。`);
+  }
+  if (checks.maxFileLines !== false && oversizedList.length) {
+    warn(`[代码熵] 超长文件 ${oversizedList.length} 个：${oversizedList.slice(0, 5).join("、")}——超过行数上限应拆分。`);
+  }
+  if (checks.requireBaseline !== false && !baselineIgnored) {
+    warn("[存量债] 没有基线文件（.sop/baseline.json）——无法区分「存量」与「新增」。跑 `node scripts/sop-check.mjs --refresh` 建立基线，之后只报新增。");
+  }
+} else {
+  // ── 有基线 → 逐项对比 ────────────────────────────────────────────────────
+  // 规则（每项独立）：
+  //   current > baseline → 报「比基线多 N 处」（新增即回归）
+  //   current < baseline → 自动收敛基线到 current
+  //   current = baseline → 静默（存量不阻断）
+  //   current 为 null（该项检查未启用）→ 不动基线
+  const next = { ...baseline };
+  let converged = false;
+  const newItems = [];
+  const adoptedItems = [];
+
+  for (const m of baseMetrics) {
+    const b = readBaselineValue(m.key);
+    const cur = m.current;
+    // 该项检查未启用 → 保持基线原值，不比较也不收敛。
+    if (cur === null) {
+      if (b !== null) next[m.key] = b;
+      continue;
+    }
+    if (b === null) {
+      // 基线里没有这一项 —— 两种情况：
+      //   1. 旧格式基线（v5.0 早期只有色值字段），本次首次纳入该指标；
+      //   2. 该指标是新增的。
+      // 都不能当成「新增回归」报出来——那会让升级当天 CI 直接红。
+      // 正确做法：把当前值记为基线（存量豁免），并提示一次。
+      next[m.key] = cur;
+      metrics[`${m.key}Baseline`] = cur;
+      metrics[`${m.key}Current`] = cur;
+      metrics[`${m.key}Delta`] = 0;
+      metrics[`${m.key}Adopted`] = true;
+      adoptedItems.push(m.label);
+      continue;
+    }
+    const delta = cur - b;
+    metrics[`${m.key}Baseline`] = b;
+    metrics[`${m.key}Current`] = cur;
+    metrics[`${m.key}Delta`] = delta;
+
+    if (delta > 0) {
+      // 超过基线 → **FAIL**，不是 WARN。
+      //
+      // 为什么新增必须阻断：
+      //   README 承诺「只挡新增，不挡存量」。若新增只是 WARN，
+      //   它就会被接受——这正是 v4 的病根（「WARN 属已知接受项」）。
+      //   基线机制的全部意义就是让「新增」可精确识别并拦住；
+      //   只 WARN 的话，基线就只是个数字装饰品。
+      //
+      //   存量不阻断 ≠ 新增不阻断。前者靠基线豁免，后者靠 FAIL 拦住。
+      fail(`[存量债] ${m.label}比基线多 ${delta} ${m.unit}（基线 ${b} → 当前 ${cur}）——新增同类问题算回归，必须改掉：${m.hint}`);
+      for (const d of m.detail()) fail(d);
+      newItems.push(`${m.label} +${delta}`);
+      // 基线**不上调**。上调 = 把新增当作存量接受掉 =
+      // v4「告警被接受 → 等于没告警」的病根。
+      // 想下调基线以容纳新增，必须显式 --refresh（人工确认过）。
+    } else if (delta < 0) {
+      // 存量下降 → 自动收敛基线（单向棘轮）。
+      //
+      // 为什么必须自动：不自动的话，团队清理了 13 处后基线仍卡在旧数字，
+      // 于是再写 13 处门禁依然不报——清理成果被抵消，
+      // 基线变成只能涨不能落的死数字。
+      //
+      // 为什么只降不升：自动上调 = 自动接受新增 = 门禁自我解除武装。
+      next[m.key] = cur;
+      converged = true;
+      metrics[`${m.key}Converged`] = true;
+    }
+    // delta === 0 → 静默（这就是「存量不阻断」）。
+  }
+
+  // 色值的两个分项必须同步——只改 total 会让基线内部自相矛盾
+  //（total 降了但分项没降），下次对比拿分项算出来的数和 total 对不上。
+  if (colorDebtNow && readBaselineValue("totalColorCount") !== null) {
+    const bTotal = readBaselineValue("totalColorCount");
+    if (metrics.totalColorCountDelta < 0) {
+      next.styleColorCount = colorDebtNow.style.length;
+      next.codeColorCount = colorDebtNow.code.length;
+    } else if (bTotal !== colorDebtNow.total) {
+      next.styleColorCount = colorDebtNow.style.length;
+      next.codeColorCount = colorDebtNow.code.length;
+    }
+  }
+
+  if (converged || adoptedItems.length) {
+    try {
+      const dir = join(cwd, ".sop");
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      next.refreshedAt = new Date().toISOString();
+      writeFileSync(baselinePath, JSON.stringify(next, null, 2), "utf8");
+      if (converged) metrics.baselineConverged = true;
+      if (adoptedItems.length) {
+        metrics.baselineAdopted = adoptedItems;
+        // 说明为什么要提示：新增的指标被记为存量，是一次「默认接受」。
+        // 用户该知道基线里多了什么、以及这些存量是可以被清理掉的。
+        warn(`[存量债] 基线新增了 ${adoptedItems.length} 项指标（${adoptedItems.join("、")}），当前值已记为存量——存量不阻断，但清理掉会自动收敛。这是升级到全指标基线的一次性动作。`);
+      }
+    } catch (e) {
+      warn(`无法收敛基线：${e.message}`);
     }
   }
 }
@@ -628,18 +784,28 @@ if (REFRESH) {
     legacy: projectCfg.colorAllowPatterns || [],
   });
   const debt = colorDebtNow || collectColorDebt(codePaths, stylePaths, (r, v) => isIgnored(r) || allowChecker(r, v), readText);
+  // 基线覆盖全部可量化存量——与对比/收敛环节共用同一张指标表，
+  // 保证三处口径完全一致（否则会出现「基线里有、对比时找不到」的错位）。
   const b = {
     totalColorCount: debt.total,
     styleColorCount: debt.style.length,
     codeColorCount: debt.code.length,
+    consoleCount: checks.consoleLog !== false ? metrics.consoleCount : 0,
+    anyCount: checks.anyType !== false ? metrics.anyCount : 0,
+    oversizedCount: checks.maxFileLines !== false ? metrics.oversizedCount : 0,
     refreshedAt: new Date().toISOString(),
   };
   const dir = join(cwd, ".sop");
   try {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "baseline.json"), JSON.stringify(b, null, 2), "utf8");
-    // 只清掉"色值"相关告警，其余（console/any/强制层）不该被 refresh 掩盖
-    const kept = warns.filter((w) => !/硬编码色/.test(w) && !/色值比基线/.test(w));
+    // 建立基线 = 把当前存量全部记为「存量」，于是相关告警应被抑制。
+    // 只清掉与基线相关的告警，其余（强制层/验证能力/CI 接入）不该被 refresh 掩盖。
+    const kept = warns.filter((w) =>
+      !/硬编码色/.test(w) && !/色值比基线/.test(w) &&
+      !/console 残留/.test(w) && !/any 类型/.test(w) &&
+      !/超长文件/.test(w) && !/比基线多/.test(w)
+    );
     const cleared = warns.length - kept.length;
     warns.length = 0;
     warns.push(...kept);
@@ -649,7 +815,7 @@ if (REFRESH) {
     // --json 模式下 stdout 必须是纯 JSON，否则消费方（CI 脚本、hook）
     // 一旦 JSON.parse 就炸。人类可读的信息统一走 metrics / warns。
     if (!JSON_OUT) {
-      console.log(`✔ 已刷新存量基线：色值 ${b.totalColorCount}（样式 ${b.styleColorCount} / 代码 ${b.codeColorCount}）${cleared ? `，抑制 ${cleared} 条色值告警` : ""}`);
+      console.log(`✔ 已刷新存量基线：色值 ${b.totalColorCount}（样式 ${b.styleColorCount} / 代码 ${b.codeColorCount}）· console ${b.consoleCount} · any ${b.anyCount} · 超长文件 ${b.oversizedCount}${cleared ? `，抑制 ${cleared} 条存量告警` : ""}`);
     }
   } catch (e) {
     fail(`无法写入基线文件：${e.message}`);

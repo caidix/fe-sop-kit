@@ -13,8 +13,8 @@
 | AI-INSERT 标记 | 109 处，零校验 | 不需要 |
 | 通用方法论 | 复制进每个项目 | 用户级 `sop-work`，装一次 |
 | 门禁触发 | 靠人记得敲命令 | **Stop hook + CI 双通道** |
-| 存量债 | 只报数字，越积越多 | **基线制**：存量不阻断，新增才阻断 |
-| 自检 | 40 条静态断言 | **70 项行为测试**（真跑脚本） |
+| 存量债 | 只报数字，越积越多 | **基线制**：存量豁免，新增判 FAIL 拦住 |
+| 自检 | 40 条静态断言 | **96 项行为测试**（真跑脚本） |
 
 设计哲学借鉴 [cursor/plugins · pstack](https://github.com/cursor/plugins/tree/main/harness/pstack)：
 **规则要短到能被引用，经验要编码进结构而不是文字。**
@@ -96,10 +96,15 @@ node <kit>/skills/sop-init/scripts/migrate-v4-to-v5.mjs
 ### 门禁
 
 ```bash
-node scripts/sop-check.mjs            # 人看
-node scripts/sop-check.mjs --strict   # CI 用（WARN 也失败）
+node scripts/sop-check.mjs            # 人看 / CI 用（FAIL 阻断，WARN 不阻断）
+node scripts/sop-check.mjs --strict   # 连 WARN 也失败（存量清干净、能力补齐后再用）
 node scripts/sop-check.mjs --refresh  # 建立/刷新存量基线
 ```
+
+**CI 用默认模式，不用 `--strict`。** v5 的分层是「存量不阻断，新增才阻断」——
+新增已经判 FAIL，默认模式就能拦住回归。而 `--strict` 会把「能力缺失」类
+（强制层未接入、验证技能缺失）也变成阻断，那是「还没搭建」的一次性工作，
+在团队动手之前就红屏，只会逼他们关掉检查。回到 v4「没人跑检查」。
 
 **Stop hook** 让 AI 宣布「完成」时必须过门禁：
 
@@ -124,10 +129,39 @@ node scripts/sop-check.mjs --refresh   # 建立基线（记录当前存量）
 之后：
 
 - 存量在基线内 → **不告警**（存量不阻断）
-- 超过基线 → 报「比基线多 N 处」（新增即回归）
+- 超过基线 → 判 **FAIL**「比基线多 N 处」（新增即回归，必须改）
 - 低于基线 → **自动收敛基线**（无需 `--refresh`，跑一次门禁就降）
 
 **只挡新增，不挡存量。** 这样门禁才能真正进 CI。
+
+### 基线覆盖全部可量化存量
+
+| 指标 | 说明 |
+|---|---|
+| `totalColorCount` | 硬编码色值（分 `styleColorCount` / `codeColorCount`） |
+| `consoleCount` | console 残留 |
+| `anyCount` | `any` 类型 |
+| `oversizedCount` | 超长文件 |
+
+为什么必须全覆盖：曾经只给色值开豁免，理由是「console/any 数量少、清理快」。
+air-chat 实测 console **84 处**、any **49 处**——一点都不少，
+而且 any 的清理要逐处改类型，远不是「清理快」。
+结果这些存量在 CI 里全部阻断 → 流水线永远红 → 团队只能关掉检查 → 回到 v4。
+
+不进基线的项：强制层缺失、验证能力缺失、CI/hook 未接入——
+这些不是「存量数字」，是「还没做」，无法用数字豁免。
+它们默认 WARN，可用 `sop.config.json` 的 `checks.enforceAsFail: true` 升级为 FAIL。
+
+### 三级分层：FAIL / 存量豁免 / 能力待办
+
+| 类别 | 例子 | 门禁行为 |
+|---|---|---|
+| **回归** | 新增 1 处硬编码色值 | **FAIL** —— 必须改 |
+| **存量** | 已有的 133 处色值 | 豁免 —— 不告警，但基线会自动下降 |
+| **能力待办** | 强制层未接入 | WARN —— 一次性搭建，`enforceAsFail` 可升级 |
+
+「存量不阻断」不等于「新增不阻断」。前者靠基线豁免，后者靠 FAIL 拦住——
+若新增只是 WARN，它就会被接受，基线机制就成了数字装饰品。
 
 ### 基线是单向棘轮
 
@@ -139,8 +173,7 @@ node scripts/sop-check.mjs --refresh   # 建立基线（记录当前存量）
 若基线可自动上调，v4 的病根会原样复现：新增 → 告警 → 有人跑 `--refresh` 接受 →
 基线抬高 → 再新增不再告警。**接受了的告警就等于没有告警。**
 
-收敛时 `totalColorCount` / `styleColorCount` / `codeColorCount` 三个字段同步更新，
-基线内部保持自洽（style + code === total）。
+收敛时所有分项同步更新，基线内部保持自洽（style + code === total）。
 
 ### ⚠️ `.sop/baseline.json` 必须入库
 
@@ -154,8 +187,8 @@ node scripts/sop-check.mjs --refresh   # 建立基线（记录当前存量）
 基线**不是本地缓存，是团队共享的存量契约**。它不入库的后果是连锁的：
 
 1. CI 全新检出 → 没有基线文件；
-2. 所有存量裸报（air-chat 实测 133 处）；
-3. `--strict` 退出码 1 → **流水线永远红**；
+2. 所有存量裸报（air-chat 实测 133 处色值 + 84 处 console + 49 处 any）；
+3. 退出码 1 → **流水线永远红**；
 4. 团队唯一出路是关掉检查 → 回到 v4「检查形同虚设」。
 
 门禁用 `git check-ignore` 主动检测这个状态并判 **FAIL**（不是提醒——这是必然导致
@@ -193,7 +226,7 @@ scripts/
 node scripts/kit-self-check.mjs
 ```
 
-70 项**行为测试**——真跑 scan-repo / gen-rules / sop-check / Stop hook / 迁移器，断言输出而非源码文本。
+96 项**行为测试**——真跑 scan-repo / gen-rules / sop-check / Stop hook / 迁移器，断言输出而非源码文本。
 
 > v4.x 的自检全是静态断言（grep 源码），能验证"脚本里写了 `git ls-remote`"，
 > 但验证不了"这个 `git ls-remote` 真的能跑通"。v4.5 修的 `regressionGuards` 数组 bug
@@ -231,7 +264,7 @@ node <临时目录>/skills/sop-init/scripts/migrate-v4-to-v5.mjs
 - `scan-repo.mjs`：从真实代码读出 40+ 项事实，消灭 67 个占位符
 - `gen-rules.mjs`：生成原生 `.mdc`（`alwaysApply` 控制常驻 vs 按需）
 - `scan-lib.mjs`：扫描与门禁共用逻辑，**保证基线数字与门禁数字同口径**
-- 存量基线制：存量不阻断，新增才阻断
+- 存量基线制：存量豁免不阻断，新增判 FAIL 拦住
 - Stop hook：AI 宣布完成时强制过门禁
 - `sop-check` v5.0：预算只管常驻层；新增「门禁接入」「验证能力」检查项
 
@@ -245,7 +278,7 @@ node <临时目录>/skills/sop-init/scripts/migrate-v4-to-v5.mjs
 - 修 TODO 否定语境词表缺「有无/不应」
 
 **自检**
-- 从 40 条静态断言 → 70 项行为测试
+- 从 40 条静态断言 → 96 项行为测试
 
 ### v4.5 及更早
 

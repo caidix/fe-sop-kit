@@ -339,7 +339,11 @@ if (existsSync(pkgPath)) {
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
     if (!pkg.scripts) pkg.scripts = {};
     if (!pkg.scripts["sop:check"]) {
-      pkg.scripts["sop:check"] = "node scripts/sop-check.mjs --strict";
+      // 默认模式，不用 --strict。
+      // 新增回归已判 FAIL，默认模式就能拦住；
+      // --strict 会把「能力缺失」类也变成阻断，团队动手前就红屏，
+      // 只会逼他们关掉检查。
+      pkg.scripts["sop:check"] = "node scripts/sop-check.mjs";
       planAdd("edit", "package.json", "package.json", "新增 sop:check script");
       if (!DRY) writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
       say("  ✓ package.json 新增 sop:check script");
