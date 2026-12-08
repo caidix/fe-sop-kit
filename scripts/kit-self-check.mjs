@@ -16,7 +16,7 @@
 // ==============================================================================
 
 import { readFileSync, existsSync, readdirSync, statSync, mkdirSync, writeFileSync, rmSync, cpSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, basename } from "node:path";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 
@@ -30,6 +30,7 @@ let pass = 0;
 function ok() { pass++; }
 
 function readText(p) { try { return readFileSync(p, "utf8"); } catch { return null; } }
+function readJSON(p) { try { return JSON.parse(readText(p) || "{}"); } catch { return {}; } }
 function walk(dir, acc = []) {
   if (!existsSync(dir)) return acc;
   for (const e of readdirSync(dir)) {
@@ -380,13 +381,148 @@ resetRules();
 
   // 新增一处违规 → 必须报「比基线多」
   const cssPath = join(sandbox, "src", "styles", "app.css");
+  const tsxPath = join(sandbox, "src", "components", "Button.tsx");
   const cssOrig = readText(cssPath);
-  writeFileSync(cssPath, cssOrig + "\n.d { color: #123456; }\n", "utf8");
+  const tsxOrig = readText(tsxPath);
+  const cssWithExtra = cssOrig + "\n.d { color: #123456; }\n";
+  writeFileSync(cssPath, cssWithExtra, "utf8");
   const withNew = JSON.parse(run(process.execPath, [projectChecker, "--json"], { cwd: sandbox }).stdout || "{}");
   if (!(withNew.warns || []).some((w) => /比基线多/.test(w))) {
     fail("新增违规未触发「比基线多」告警");
   } else ok();
+
+  // 单向棘轮：新增时基线**不得**自动上调。
+  // 自动上调 = 自动把新增接受为存量 = 门禁自我解除武装，
+  // 这正是 v4「告警被接受 → 等于没告警」的病根。
+  const baseAfterUp = readJSON(join(sandbox, ".sop", "baseline.json")) || {};
+  const baseTotal = Number(baseAfterUp.totalColorCount);
+  const curTotal = Number((withNew.metrics || {}).colorCurrent);
+  if (curTotal > baseTotal && baseTotal !== Number((withNew.metrics || {}).colorBaseline)) {
+    fail("新增违规后基线被自动上调——自动接受新增等于门禁失效");
+  } else if (baseTotal > curTotal) {
+    fail("基线被自动下调但当前并未下降——棘轮方向反了");
+  } else ok();
+
   writeFileSync(cssPath, cssOrig, "utf8");
+
+  // 自动收敛：清理掉色值后，不带 --refresh 也应把基线降下来。
+  // README 承诺「低于基线 → 自动收敛基线」；若不自动，
+  // 团队清理了成果却仍被旧基线保护——清理等于白做。
+  //
+  // 构造方式：先把含额外色值的版本刷进基线（让基线高于当前），
+  // 再删掉它们，制造真实下降。
+  // CSS 和 TSX 都动——只有 style 降而 code 不降的话，
+  // 「分项同步」这个断言就没有区分度，坏了也测不出来。
+  const tsxWithExtra = tsxOrig + `\nexport const X = <i className="bg-[#abcdef]" />;\n`;
+  writeFileSync(cssPath, cssWithExtra, "utf8");
+  writeFileSync(tsxPath, tsxWithExtra, "utf8");
+  run(process.execPath, [projectChecker, "--refresh"], { cwd: sandbox });
+  const baseBefore = readJSON(join(sandbox, ".sop", "baseline.json")) || {};
+  const totalBefore = Number(baseBefore.totalColorCount);
+  writeFileSync(cssPath, cssOrig, "utf8");
+  writeFileSync(tsxPath, tsxOrig, "utf8");
+  const convergeRun = run(process.execPath, [projectChecker, "--json"], { cwd: sandbox });
+  const convergeRes = JSON.parse(convergeRun.stdout || "{}");
+  const baseAfter = readJSON(join(sandbox, ".sop", "baseline.json")) || {};
+  const totalAfter = Number(baseAfter.totalColorCount);
+  if (!(convergeRes.metrics || {}).colorBaselineConverged) {
+    fail(`存量下降后基线未自动收敛（${totalBefore} → ${totalAfter}）——README 承诺的「低于基线自动收敛」未实现`);
+  } else ok();
+  if (!(totalAfter < totalBefore)) {
+    fail(`基线未下降（${totalBefore} → ${totalAfter}）——收敛必须让数字变小`);
+  } else ok();
+
+  // 三个字段必须同步收敛，且内部自洽（style + code === total）。
+  // 只改 total 会让基线自相矛盾：total 降了但分项停在旧值，
+  // 下次对比拿分项算出来的数和 total 对不上。
+  //
+  // 判定口径：分项必须跟着降（不能停在旧值），
+  // 且降后的分项和必须等于降后的 total。
+  const styleBefore = Number(baseBefore.styleColorCount);
+  const codeBefore = Number(baseBefore.codeColorCount);
+  const styleAfter = Number(baseAfter.styleColorCount);
+  const codeAfter = Number(baseAfter.codeColorCount);
+  if (styleAfter > styleBefore || codeAfter > codeBefore) {
+    fail(`基线分项未同步收敛（style ${styleBefore} → ${styleAfter}，code ${codeBefore} → ${codeAfter}）——分项不能比旧值大`);
+  } else ok();
+  if (styleAfter + codeAfter !== totalAfter) {
+    fail(`基线内部不自洽：style(${styleAfter}) + code(${codeAfter}) ≠ total(${totalAfter})`);
+  } else ok();
+  // 前提检查：两个分项必须真的都降了，否则上面的断言恒真。
+  if (!(styleAfter < styleBefore) || !(codeAfter < codeBefore)) {
+    fail(`测试前提不成立：style ${styleBefore}→${styleAfter}、code ${codeBefore}→${codeAfter}，分项同步断言会恒真，测不出问题`);
+  } else ok();
+
+  // --refresh --json 的 stdout 必须是纯 JSON。
+  // 曾经直接 console.log 刷屏，导致 JSON.parse 失败——
+  // CI 脚本和 hook 都按 JSON 消费这个输出。
+  const refreshJson = run(process.execPath, [projectChecker, "--refresh", "--json"], { cwd: sandbox });
+  try {
+    JSON.parse(refreshJson.stdout || "");
+    ok();
+  } catch (e) {
+    fail(`--refresh --json 的 stdout 不是纯 JSON：${(refreshJson.stdout || "").slice(0, 120)}`);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 8c. 基线必须入库（否则 CI 永远红）
+//
+// 背景：.sop/ 里有两个文件，性质完全不同——
+//   scan.json    机器产物，随时可重新生成 → 应该忽略
+//   baseline.json 团队共享的存量契约     → 必须入库
+//
+// 如果整个 .sop/ 被 gitignore：CI 全新检出拿不到 baseline.json，
+// 于是所有存量全部裸报 → --strict 退出码 1 → 流水线永远红。
+// 团队的唯一出路是关掉检查——这正是 v4「检查形同虚设」的重演。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const giDir = join(tmpdir(), `sop-kit-gitignore-${process.pid}`);
+  rmSync(giDir, { recursive: true, force: true });
+  mkdirSync(join(giDir, "src", "styles"), { recursive: true });
+  mkdirSync(join(giDir, ".codebuddy", "rules"), { recursive: true });
+  mkdirSync(join(giDir, "scripts", "lib"), { recursive: true });
+  writeFileSync(join(giDir, "package.json"), JSON.stringify({ name: "gi-demo", version: "1.0.0" }), "utf8");
+  writeFileSync(join(giDir, "CODEBUDDY.md"), "<!-- SOP-VERSION: 5.0 -->\n# 项目指引\n", "utf8");
+  writeFileSync(join(giDir, ".codebuddy", "rules", "baseline.mdc"), "---\ndescription: t\nalwaysApply: true\n---\n# t\n", "utf8");
+  writeFileSync(join(giDir, "src", "styles", "app.css"), ".a { color: #ff0000; }\n", "utf8");
+  cpSync(join(kitDir, "skills/sop-init/scripts/sop-check.mjs"), join(giDir, "scripts", "sop-check.mjs"));
+  cpSync(join(kitDir, "skills/sop-init/scripts/lib/scan-lib.mjs"), join(giDir, "scripts", "lib", "scan-lib.mjs"));
+
+  const giChecker = join(giDir, "scripts", "sop-check.mjs");
+
+  // 场景 A：.sop/ 整个被忽略 → 基线视为未入库 → 必须 FAIL
+  writeFileSync(join(giDir, ".gitignore"), ".sop/\n", "utf8");
+  run("git", ["init", "-q"], { cwd: giDir });
+  const rA = JSON.parse(run(process.execPath, [giChecker, "--json"], { cwd: giDir }).stdout || "{}");
+  if ((rA.fails || []).some((f) => /gitignore/.test(f))) {
+    ok();
+  } else {
+    fail("基线被 .gitignore 忽略时未判 FAIL——CI 全新检出拿不到基线，--strict 会永远红");
+  }
+
+  // 场景 B：只忽略 scan.json，基线入库 → 不应报这条 FAIL
+  writeFileSync(join(giDir, ".gitignore"), ".sop/scan.json\n", "utf8");
+  const rB = JSON.parse(run(process.execPath, [giChecker, "--json"], { cwd: giDir }).stdout || "{}");
+  if ((rB.fails || []).some((f) => /gitignore/.test(f))) {
+    fail("基线未被忽略时仍误报 gitignore FAIL");
+  } else ok();
+
+  // 场景 C：基线文件**存在**但被忽略 → 仍必须 FAIL。
+  // 这是 air-chat 的真实状态：本地一切正常，CI 全新检出才炸。
+  // 如果只在「基线缺失」分支里检查，这个缺陷在本地完全看不见。
+  writeFileSync(join(giDir, ".gitignore"), ".sop/\n", "utf8");
+  mkdirSync(join(giDir, ".sop"), { recursive: true });
+  writeFileSync(join(giDir, ".sop", "baseline.json"),
+    JSON.stringify({ totalColorCount: 1, styleColorCount: 1, codeColorCount: 0 }, null, 2), "utf8");
+  const rC = JSON.parse(run(process.execPath, [giChecker, "--json"], { cwd: giDir }).stdout || "{}");
+  if ((rC.fails || []).some((f) => /gitignore/.test(f))) {
+    ok();
+  } else {
+    fail("基线存在但被 .gitignore 忽略时未判 FAIL——本地看不见、CI 才炸的缺陷");
+  }
+
+  rmSync(giDir, { recursive: true, force: true });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -503,6 +639,30 @@ resetRules();
       if (!existsSync(join(dirRuleDir, ".codebuddy", "rules", "baseline.auto.mdc"))) {
         fail("gen-rules 未把脚本稿另存为 *.auto.mdc（人工规则存在时应避让）");
       } else ok();
+      // auto 稿必须降级为按需加载。
+      // 沿用源文件的 alwaysApply: true 会让人工稿和脚本稿一起常驻注入，
+      // 两份职责重叠的内容同时进上下文——v5 减负目标直接归零。
+      const autoText = readText(join(dirRuleDir, ".codebuddy", "rules", "baseline.auto.mdc")) || "";
+      if (/alwaysApply:\s*true/.test(autoText)) {
+        fail("gen-rules 生成的 *.auto.mdc 仍是 alwaysApply: true（脚本稿与人工稿双重常驻注入）");
+      } else ok();
+      if (!/alwaysApply:\s*false/.test(autoText)) {
+        fail("gen-rules 生成的 *.auto.mdc 缺少 alwaysApply: false");
+      } else ok();
+
+      // 门禁必须把「常驻的 auto 稿」判 FAIL，而不是只提醒。
+      // 这是纯浪费状态，不是值得提醒的小瑕疵。
+      writeFileSync(
+        join(dirRuleDir, ".codebuddy", "rules", "baseline.auto.mdc"),
+        autoText.replace(/alwaysApply:\s*false/, "alwaysApply: true"),
+        "utf8"
+      );
+      const r2 = JSON.parse(run(process.execPath, [join(dirRuleDir, "scripts", "sop-check.mjs"), "--json"], { cwd: dirRuleDir }).stdout || "{}");
+      if ((r2.fails || []).some((f) => /常驻的脚本生成稿/.test(f))) {
+        ok();
+      } else {
+        fail("门禁未把常驻的 *.auto.mdc 判为 FAIL（应视为纯浪费，而非仅提醒）");
+      }
     }
   }
 
@@ -532,6 +692,20 @@ resetRules();
 
   if (ruleChars + pbChars > 12000) fail(`sop-work 总体量 ${ruleChars + pbChars} > 12000，减负目标未达成`);
   else ok();
+
+  // 索引完整性：sop-work 下的每份文档都必须在 SKILL.md 里被引用。
+  // 「写了但没人读」= 死文档，等于白占磁盘却从不生效——
+  // agent 只会读 SKILL.md 里点名的文件，没被点名的等于不存在。
+  const workDocs = [
+    ...walk(join(kitDir, "skills/sop-work/principles")),
+    ...walk(join(kitDir, "skills/sop-work/playbooks")),
+    ...walk(join(kitDir, "skills/sop-work/references")),
+  ].filter((p) => p.endsWith(".md"));
+  const skillMd = readText(join(kitDir, "skills/sop-work/SKILL.md"));
+  const orphans = workDocs.filter((p) => !skillMd.includes(basename(p)));
+  if (orphans.length) {
+    fail(`sop-work 有 ${orphans.length} 份文档未被 SKILL.md 索引，agent 永远不会读：${orphans.map((p) => relative(kitDir, p)).join("、")}`);
+  } else ok();
 
   const tplRoot = join(kitDir, "skills/sop-init-frontend/templates");
   if (existsSync(tplRoot)) {

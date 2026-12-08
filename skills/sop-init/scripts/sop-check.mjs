@@ -42,6 +42,23 @@ const warn = (m) => warns.push(m);
 function readText(p) { try { return readFileSync(p, "utf8"); } catch { return ""; } }
 function readJSON(p) { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } }
 function rel(p) { return relative(cwd, p).replace(/\\/g, "/"); }
+
+// 判断某个路径是否被 git 忽略。
+//
+// 用 `git check-ignore` 而不是自己解析 .gitignore——
+// git 的忽略来源有很多层（.gitignore 多级、.git/info/exclude、全局 core.excludesFile），
+// 手写解析必然漏判，而漏判的后果正是这个检查要防止的问题（基线没入库 → CI 永远红）。
+//
+// 非 git 仓库 / 没装 git → 返回 false（不因缺少 git 而误报）。
+function isGitIgnored(p) {
+  try {
+    const r = spawnSync("git", ["check-ignore", "-q", p], { cwd, stdio: "ignore" });
+    // exit 0 = 被忽略；exit 1 = 未被忽略；其他 = 无法判定
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
 function walk(dir, acc = [], depth = 0) {
   if (depth > 6) return acc;
   let entries;
@@ -150,16 +167,19 @@ if (hasEntry && rulesFiles.length === 0) {
 
 // 脚本稿与人工稿并存检查。
 // 迁移器不会覆盖人工规则，脚本稿另存为 *.auto.mdc。
-// 但如果两者都是 alwaysApply: true，内容会重复注入上下文——
-// 而且人工稿通常质量更高（项目私有知识），脚本稿是通用初稿。
-// 所以：常驻层出现 *.auto.* 时必须告警，让人做取舍。
+// gen-rules 现在一律把 auto 稿降级为 alwaysApply: false——
+// 但旧项目/手工编辑可能留下常驻的 auto 稿。
+// 常驻的 auto 稿 = 同一职责的两份内容一起进上下文，
+// 而人工稿质量更高（项目私有知识）、脚本稿只是通用初稿。
+// 这不是「值得提醒」的小瑕疵，而是直接违背 v5 减负目标的状态 → 判 FAIL。
 const autoRules = rulesFiles.filter((f) => f.includes(".auto."));
 if (autoRules.length) {
   const autoResident = autoRules.filter((f) => /alwaysApply:\s*true/.test(readText(rulePath(f))));
   if (autoResident.length) {
-    warn(`.codebuddy/rules/ 存在常驻的脚本生成稿（${autoResident.join("、")}）——它与人工规则职责重复，且质量通常更低。请人工对比后删除脚本稿，或把它改成 alwaysApply: false。`);
+    fail(`.codebuddy/rules/ 存在常驻的脚本生成稿（${autoResident.join("、")}）——它与人工规则职责重复且质量更低，等于把省下的上下文又还回去。改成 alwaysApply: false，或人工对比后删除脚本稿。`);
   }
 }
+
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 3. kit 版本与远端 commit
@@ -510,14 +530,35 @@ const baselinePath = join(cwd, ".sop", "baseline.json");
 const baseline = readJSON(baselinePath);
 const limit2 = Number.isFinite(projectCfg.maxWarningsPerCheck) ? projectCfg.maxWarningsPerCheck : 5;
 
+// 基线入库检查——必须独立于「基线是否存在」来判断。
+//
+// 为什么不能只在「基线缺失」分支里检查：
+// 本地有基线、但被 .gitignore 忽略了 → 本地门禁一切正常，
+// 但 CI 全新检出没有基线 → 存量全裸报 → --strict 永远红。
+// 这个缺陷在本地完全看不见，只有把它独立出来才能发现。
+//
+// 判据用 `git check-ignore`（覆盖多级 .gitignore、.git/info/exclude、
+// 全局 core.excludesFile），不自己解析 .gitignore——漏判的后果正是这里要防的。
+const baselineIgnored = isGitIgnored(baselinePath);
+if (baselineIgnored) {
+  fail("[存量债] .sop/baseline.json 被 .gitignore 忽略了——基线是团队共享的存量契约，不是本地缓存。它不入库，CI 全新检出就拿不到基线，所有存量裸报（air-chat 实测 133 处），--strict 永远红，团队最终只能关掉检查。请在 .gitignore 里排除该文件（.sop/scan.json 可以继续忽略）。");
+  metrics.baselineIgnored = true;
+}
+
 if (baseline && Number.isFinite(baseline.totalColorCount)) {
-  const current = colorDebtNow ? colorDebtNow.total : 0;
+  // 色值检查被关闭（checks.hardcodedColor === false）时 colorDebtNow 为 null，
+  // 此时 current 会算成 0，看起来像"存量清零了"——那是假信号，不是事实。
+  // 护栏：拿不到扫描结果就不动基线。
+  const canCompare = colorDebtNow !== null;
+  const current = canCompare ? colorDebtNow.total : baseline.totalColorCount;
   const delta = current - baseline.totalColorCount;
   metrics.colorBaseline = baseline.totalColorCount;
   metrics.colorCurrent = current;
   metrics.colorDelta = delta;
 
-  if (delta > 0) {
+  if (!canCompare) {
+    // 色值检查未启用/未产出结果 → 基线保持原样，不做比较也不收敛。
+  } else if (delta > 0) {
     // 超过基线 → 只报新增部分，存量不重复刷屏
     warn(`[存量债] 硬编码色值比基线多 ${delta} 处（基线 ${baseline.totalColorCount} → 当前 ${current}）——新增同类问题算回归，请改用 token。`);
     if (colorDebtNow) {
@@ -526,21 +567,41 @@ if (baseline && Number.isFinite(baseline.totalColorCount)) {
       if (codeVals.length) warn(`  ↳ 代码层 ${colorDebtNow.code.length} 处：${codeVals.join("、")}`);
       if (styleVals.length) warn(`  ↳ 样式层 ${colorDebtNow.style.length} 处：${styleVals.join("、")}`);
     }
-  } else {
-    // 在基线内（含下降）→ 不报色值告警。
-    // 这就是「存量不阻断、只挡新增」的实现点。
-    // 存量下降时收敛基线——数字只会变小，不会被"接受"后固化。
-    if (delta < 0 && REFRESH) {
-      try {
-        const dir = join(cwd, ".sop");
-        if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-        writeFileSync(baselinePath, JSON.stringify({ ...baseline, totalColorCount: current, refreshedAt: new Date().toISOString() }, null, 2), "utf8");
-      } catch (e) {
-        warn(`无法更新基线：${e.message}`);
-      }
+    // 基线**不上调**。
+    // 上调 = 把新增当作存量接受掉 = v4「告警被接受 → 等于没告警」的病根。
+    // 想下调基线以容纳新增，必须显式 --refresh（人工确认过）。
+  } else if (delta < 0) {
+    // 存量下降 → 自动收敛基线（单向棘轮）。
+    //
+    // 为什么必须自动：README 承诺「低于基线 → 自动收敛基线」。
+    // 如果不自动，团队清理了 13 处色值后，基线仍卡在旧数字——
+    // 于是他们再写 13 处，门禁依然不报。清理成果被抵消，
+    // 基线变成一个只能涨不能落的死数字。
+    //
+    // 为什么只降不升：自动上调 = 自动接受新增 = 门禁自我解除武装。
+    // 所以收敛是单向的：下降自动发生，上升必须人工 --refresh。
+    try {
+      const dir = join(cwd, ".sop");
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      const next = {
+        ...baseline,
+        totalColorCount: current,
+        // 三个字段同步收敛——只改 total 会让 style/code 两个字段
+        // 永远停在旧值，基线内部自相矛盾（total 降了但分项没降）。
+        styleColorCount: colorDebtNow.style.length,
+        codeColorCount: colorDebtNow.code.length,
+        refreshedAt: new Date().toISOString(),
+        convergedFrom: baseline.totalColorCount,
+      };
+      writeFileSync(baselinePath, JSON.stringify(next, null, 2), "utf8");
+      metrics.colorBaselineConverged = true;
+    } catch (e) {
+      warn(`无法收敛基线：${e.message}`);
     }
   }
-} else {
+  // delta === 0 → 在基线内，不告警也不动基线（这就是「存量不阻断」）。
+}
+ else {
   // 没有基线 → 照常报色值，并提示建立基线
   if (colorDebtNow) {
     const codeVals = [...new Set(colorDebtNow.code.map((h) => h.val))].slice(0, limit2);
@@ -549,7 +610,11 @@ if (baseline && Number.isFinite(baseline.totalColorCount)) {
     if (colorDebtNow.style.length) warn(`[样式层] 硬编码颜色 ${colorDebtNow.style.length} 处：${styleVals.join("、")}——样式文件里不要写死颜色，改用 var(--token)。`);
   }
   if (checks.requireBaseline !== false) {
-    warn("[存量债] 没有基线文件（.sop/baseline.json）——无法区分「存量」与「新增」。跑 `node scripts/sop-check.mjs --refresh` 建立基线，之后只报新增。");
+    // 入库检查已在上面独立做过（baselineIgnored），
+    // 这里只处理「确实没有基线」的情况——本地还没建，正常。
+    if (!baselineIgnored) {
+      warn("[存量债] 没有基线文件（.sop/baseline.json）——无法区分「存量」与「新增」。跑 `node scripts/sop-check.mjs --refresh` 建立基线，之后只报新增。");
+    }
   }
 }
 
@@ -578,7 +643,14 @@ if (REFRESH) {
     const cleared = warns.length - kept.length;
     warns.length = 0;
     warns.push(...kept);
-    console.log(`✔ 已刷新存量基线：色值 ${b.totalColorCount}（样式 ${b.styleColorCount} / 代码 ${b.codeColorCount}）${cleared ? `，抑制 ${cleared} 条色值告警` : ""}`);
+    metrics.baselineRefreshed = true;
+    metrics.baselineRefreshTotal = b.totalColorCount;
+    // 注意：这里绝不能直接 console.log。
+    // --json 模式下 stdout 必须是纯 JSON，否则消费方（CI 脚本、hook）
+    // 一旦 JSON.parse 就炸。人类可读的信息统一走 metrics / warns。
+    if (!JSON_OUT) {
+      console.log(`✔ 已刷新存量基线：色值 ${b.totalColorCount}（样式 ${b.styleColorCount} / 代码 ${b.codeColorCount}）${cleared ? `，抑制 ${cleared} 条色值告警` : ""}`);
+    }
   } catch (e) {
     fail(`无法写入基线文件：${e.message}`);
   }

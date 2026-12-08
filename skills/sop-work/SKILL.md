@@ -62,6 +62,18 @@ description: 前端开发的通用工作方法库——原则（principles）与
 | [investigate](playbooks/investigate.md) | 只读问题："X 怎么工作的" |
 | [visual-parity](playbooks/visual-parity.md) | 像素级还原另一个实现 |
 
+### 参考（references）——按需查，非触发即读
+
+前两节是**判断依据**和**执行路径**，判定完就该动手。references 是**查阅材料**，只有明确命中下面场景才打开：
+
+| 文档 | 什么时候读 |
+|------|-----------|
+| [prompting](references/prompting.md) | 要把需求/委托说清楚；或要给 AI 一句精确转向的指令 |
+| [worker](references/worker.md) | **要启动子代理之前**——子代理是独立上下文，不继承本 Skill 的规则 |
+
+> **启动子代理时必须先读 [worker](references/worker.md)**，并按它的要求把自身绝对路径写进 kickoff 第一行：
+> `Read <worker.md 的绝对路径>`。没有这一句，子代理就不知道任务边界、完成标准和报告格式。
+
 ---
 
 ## 自主性

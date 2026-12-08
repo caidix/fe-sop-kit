@@ -96,9 +96,22 @@ hook 接入见 `templates/settings.json.template`。
 ```gitignore
 # 保留：规则与门禁脚本要入库
 .codebuddy/settings.local.json
-# 忽略：本地配置与机器产物
-.sop/
+
+# .sop/ 里两个文件性质不同，别一刀切
+.sop/scan.json      # 机器产物，随时可重新生成 → 忽略
+# .sop/baseline.json 必须入库！
 ```
+
+**`.sop/baseline.json` 必须入库。** 它不是本地缓存，是**团队共享的存量契约**——
+记录"当前有多少硬编码色值算存量、多少算新增"。
+
+如果它被忽略，CI 全新检出时压根没有基线文件，于是：
+
+1. 所有存量色值全部裸报（air-chat 实测：133 处）；
+2. `--strict` 退出码 1 → **流水线永远是红的**；
+3. 团队的唯一出路是关掉检查 → 回到 v4「检查形同虚设」。
+
+门禁会主动检测这个状态并判 FAIL（`git check-ignore` 判定，覆盖所有忽略来源）。
 
 ### 5. 生成验证技能（推荐）
 

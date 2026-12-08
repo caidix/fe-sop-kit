@@ -82,12 +82,33 @@ function emit(relPath, content) {
       auto: target,
       reason: dirOccupied ? `已存在目录形式的人工规则（${dirOccupied}）` : "目标文件已存在",
     });
+    // 脚本稿是「待人工取舍的草稿」，不是铁律。
+    // 若沿用源文件的 alwaysApply: true，它会和人工稿一起常驻注入——
+    // 两份职责重叠的内容同时进上下文，恰好抵消 v5 的减负目标。
+    // 所以 auto 稿一律降级为按需加载：只有真正被引用时才读进来。
+    content = demoteToDraft(content);
   }
   written.push({ path: target, chars: content.length, lines: content.split("\n").length });
   if (dryRun) return;
   mkdirSync(dirname(join(outDir, target)), { recursive: true });
   writeFileSync(join(outDir, target), content, "utf8");
 }
+
+// 把 frontmatter 里的 alwaysApply 改成 false，并标注这是脚本草稿。
+// 只动 .mdc（有 frontmatter）；CODEBUDDY.md 这类 .md 不受影响。
+function demoteToDraft(content) {
+  if (!/^---\n/.test(content)) return content;
+  const end = content.indexOf("\n---\n", 4);
+  if (end === -1) return content;
+  const fm = content.slice(4, end);
+  const body = content.slice(end + 5);
+
+  const patched = fm
+    .replace(/alwaysApply:\s*(true|false)/, "alwaysApply: false")
+    .replace(/^description:.*$/m, "description: [脚本草稿] 待人工取舍，与人工规则重复时直接删除");
+  return `---\n${patched}\n---\n${body}`;
+}
+
 
 function mdcFrontmatter({ description, alwaysApply }) {
   return [
