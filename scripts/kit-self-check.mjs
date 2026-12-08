@@ -244,6 +244,18 @@ if (checkRes.status === null) {
   }
 }
 
+// 恢复规则文件到「刚生成」的干净状态。
+//
+// 注意：不能靠重跑 gen 恢复——v5 的 gen 不覆盖已存在的文件
+// （人工规则优先，脚本稿另存 *.auto.*），所以重跑只会再多生成一份 .auto 稿，
+// 被测试污染的 baseline.mdc 依然带占位符。
+// 正确做法：把整个 rules 目录删掉再重新生成。
+function resetRules() {
+  rmSync(join(sandbox, ".codebuddy", "rules"), { recursive: true, force: true });
+  const r = run(process.execPath, [gen, "--out", sandbox], { cwd: sandbox });
+  if (r.status !== 0) fail(`resetRules 重新生成规则失败：${(r.stderr || r.stdout || "").slice(0, 200)}`);
+}
+
 // 6b. 占位符必须 FAIL
 writeFileSync(join(sandbox, ".codebuddy", "rules", "baseline.mdc"),
   "---\ndescription: t\nalwaysApply: true\n---\n# t\n{{PROJECT_NAME}}\n", "utf8");
@@ -253,7 +265,7 @@ try { failReport = JSON.parse(failRes.stdout || "{}"); } catch {}
 if (!(failReport.fails || []).some((f) => /占位符/.test(f))) {
   fail("sop-check 未把未填占位符判为 FAIL");
 } else ok();
-run(process.execPath, [gen, "--out", sandbox], { cwd: sandbox });
+resetRules();
 
 // 6c. 缺 baseline 必须 FAIL（真正删除文件，不能只是改写内容）
 rmSync(join(sandbox, ".codebuddy", "rules", "baseline.mdc"), { force: true });
@@ -263,44 +275,67 @@ try { missReport = JSON.parse(missRes.stdout || "{}"); } catch {}
 if (!(missReport.fails || []).some((f) => /baseline/.test(f))) {
   fail("sop-check 未把缺失 baseline.mdc 判为 FAIL");
 } else ok();
-run(process.execPath, [gen, "--out", sandbox], { cwd: sandbox });
+resetRules();
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 7. 行为测试：Stop hook 三条路径
+// 7. 行为测试：Stop hook 四条路径
 // ═══════════════════════════════════════════════════════════════════════════
 mkdirSync(join(sandbox, ".codebuddy", "hooks"), { recursive: true });
 cpSync(join(kitDir, "templates/hooks/sop-stop-gate.mjs"), join(sandbox, ".codebuddy/hooks/sop-stop-gate.mjs"));
 const hook = join(sandbox, ".codebuddy/hooks/sop-stop-gate.mjs");
 const hookEnv = { ...process.env, CODEBUDDY_PROJECT_DIR: sandbox };
+// hook 输入走 stdin（CodeBuddy 规范：JSON 喂给 stdin）
+const hookInput = (obj) => JSON.stringify({ session_id: "s1", hook_event_name: "Stop", stop_hook_active: false, ...obj });
 
 // 7a. 有 FAIL → 必须阻止停止
 writeFileSync(join(sandbox, ".codebuddy", "rules", "baseline.mdc"),
   "---\ndescription: t\nalwaysApply: true\n---\n# t\n{{X}}\n", "utf8");
-const hookRes = run(process.execPath, [hook], { cwd: sandbox, env: hookEnv });
+const hookRes = run(process.execPath, [hook], { cwd: sandbox, env: hookEnv, input: hookInput({}) });
 let hookOut = {};
 try { hookOut = JSON.parse(hookRes.stdout || "{}"); } catch {}
 if (hookOut.continue !== false) {
   fail(`Stop hook 未在门禁 FAIL 时阻止停止（输出：${hookRes.stdout.slice(0, 200)}）`);
-} else if (!hookOut.reason) {
-  fail("Stop hook 阻止停止时未给出 reason");
+} else if (!hookOut.stopReason) {
+  // 字段名必须是 stopReason —— "reason" 是 SessionEnd 的输入字段，用错会被静默忽略
+  fail(`Stop hook 阻止停止时未给出 stopReason（实际字段：${Object.keys(hookOut).join(",")}）`);
+} else if (hookRes.status !== 2) {
+  // Stop 事件的文档反馈通道是「stderr + 退出码 2」
+  fail(`Stop hook 阻止停止时退出码为 ${hookRes.status}，应为 2（退出码 2 才会把 stderr 注入下一条消息）`);
+} else if (!hookRes.stderr || !hookRes.stderr.trim()) {
+  fail("Stop hook 阻止停止时未写 stderr（agent 收不到修复指引）");
 } else ok();
-run(process.execPath, [gen, "--out", sandbox], { cwd: sandbox });
+resetRules();
 
 // 7b. 无 FAIL → 必须放行
-const hookRes2 = run(process.execPath, [hook], { cwd: sandbox, env: hookEnv });
+const hookRes2 = run(process.execPath, [hook], { cwd: sandbox, env: hookEnv, input: hookInput({}) });
 if (hookRes2.stdout.trim()) {
   fail(`Stop hook 在门禁通过时仍输出内容：${hookRes2.stdout.slice(0, 200)}`);
+} else if (hookRes2.status !== 0) {
+  fail(`Stop hook 在门禁通过时退出码为 ${hookRes2.status}，应为 0`);
 } else ok();
 
 // 7c. 门禁脚本不存在 → 必须放行（不能卡死 agent）
 const emptyDir = join(tmpdir(), `sop-kit-nohook-${process.pid}`);
 rmSync(emptyDir, { recursive: true, force: true });
 mkdirSync(emptyDir, { recursive: true });
-const hookRes3 = run(process.execPath, [hook], { cwd: emptyDir, env: { ...process.env, CODEBUDDY_PROJECT_DIR: emptyDir } });
+const hookRes3 = run(process.execPath, [hook], { cwd: emptyDir, env: { ...process.env, CODEBUDDY_PROJECT_DIR: emptyDir }, input: hookInput({}) });
 if (hookRes3.status !== 0) {
   fail(`Stop hook 在门禁缺失时异常退出（status=${hookRes3.status}）——会卡死 agent`);
 } else ok();
 rmSync(emptyDir, { recursive: true, force: true });
+
+// 7d. 上一轮已拦过（stop_hook_active=true）→ 必须放行，避免 agent 被永久困住
+writeFileSync(join(sandbox, ".codebuddy", "rules", "baseline.mdc"),
+  "---\ndescription: t\nalwaysApply: true\n---\n# t\n{{X}}\n", "utf8");
+const hookRes4 = run(process.execPath, [hook], {
+  cwd: sandbox, env: hookEnv, input: hookInput({ stop_hook_active: true }),
+});
+if (hookRes4.stdout.trim()) {
+  fail(`Stop hook 在 stop_hook_active=true 时仍输出内容：${hookRes4.stdout.slice(0, 200)}`);
+} else if (hookRes4.status !== 0) {
+  fail(`Stop hook 在 stop_hook_active=true 时退出码为 ${hookRes4.status}，应为 0（防无限循环）`);
+} else ok();
+resetRules();
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 8. 门禁与扫描口径一致（关键回归点）
@@ -365,6 +400,7 @@ rmSync(emptyDir, { recursive: true, force: true });
   writeFileSync(join(migDir, "ai-context", "rules", "frontend.md"), "# v4 frontend 规则\n\n重要内容\n", "utf8");
   writeFileSync(join(migDir, "ai-context", "rules", "workflow.md"), "# v4 workflow\n", "utf8");
   writeFileSync(join(migDir, "ai-context", "design-tokens.md"), "# tokens\n", "utf8");
+  writeFileSync(join(migDir, "package.json"), JSON.stringify({ name: "mig-demo", version: "1.0.0" }), "utf8");
 
   const mig = join(kitDir, "skills/sop-init/scripts/migrate-v4-to-v5.mjs");
   const migRes = run(process.execPath, [mig, "--dry-run"], {
@@ -379,10 +415,98 @@ rmSync(emptyDir, { recursive: true, force: true });
     else ok();
     if (!/保留 ai-context\/design-tokens\.md/.test(migRes.stdout)) fail("迁移器未保留 design-tokens.md");
     else ok();
-    if (existsSync(join(migDir, "ai-context", "archive"))) fail("dry-run 修改了文件系统");
-    else ok();
   }
+
+  // 关键回归点：dry-run 必须真的只读。
+  // 早期实现把 scan-repo / gen-rules 直接指向项目目录，
+  // 于是「预览计划」实际已经把 CODEBUDDY.md、rules/、scan.json、config.json 全写进去了。
+  // 断言方式：全量文件快照 + 内容比对，比只查 archive 目录强得多。
+  const snapshot = (dir) => {
+    const out = {};
+    const walkAll = (d) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, e.name);
+        if (e.isDirectory()) walkAll(p);
+        else out[relative(migDir, p).replace(/\\/g, "/")] = readText(p) ?? "";
+      }
+    };
+    walkAll(dir);
+    return out;
+  };
+  const before = snapshot(migDir);
+  run(process.execPath, [mig, "--dry-run"], { cwd: migDir, env: { ...process.env, SOP_KIT_DIR: kitDir } });
+  const after = snapshot(migDir);
+
+  const added = Object.keys(after).filter((k) => !(k in before));
+  const changed = Object.keys(after).filter((k) => k in before && before[k] !== after[k]);
+  if (added.length) {
+    fail(`dry-run 修改了文件系统（新增 ${added.length} 个文件：${added.slice(0, 5).join("、")}）——dry-run 必须是只读的`);
+  } else ok();
+  if (changed.length) {
+    fail(`dry-run 改写了已有文件（${changed.slice(0, 5).join("、")}）——dry-run 必须是只读的`);
+  } else ok();
+
   rmSync(migDir, { recursive: true, force: true });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 9b. 目录形式规则必须被门禁识别
+//   CodeBuddy 原生支持 .codebuddy/rules/<name>/RULE.mdc。
+//   只扫一层的实现会把它判成「没有任何 .mdc 规则」FAIL，
+//   而且常驻字符统计漏算——v5 最核心的减负指标直接失真。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const dirRuleDir = join(tmpdir(), `sop-kit-dirrule-${process.pid}`);
+  rmSync(dirRuleDir, { recursive: true, force: true });
+  mkdirSync(join(dirRuleDir, "src"), { recursive: true });
+  mkdirSync(join(dirRuleDir, ".codebuddy", "rules", "my-baseline"), { recursive: true });
+  writeFileSync(join(dirRuleDir, "package.json"), JSON.stringify({ name: "dirrule-demo", version: "1.0.0" }), "utf8");
+  writeFileSync(join(dirRuleDir, "src", "a.ts"), "export const a = 1;\n", "utf8");
+  writeFileSync(join(dirRuleDir, "CODEBUDDY.md"), "<!-- SOP-VERSION: 5.0 -->\n# 项目指引\n", "utf8");
+  writeFileSync(
+    join(dirRuleDir, ".codebuddy", "rules", "my-baseline", "RULE.mdc"),
+    "---\ndescription: 人工基线\nalwaysApply: true\n---\n# 人工写的铁律\n- 金额只用整数分\n",
+    "utf8"
+  );
+  mkdirSync(join(dirRuleDir, "scripts", "lib"), { recursive: true });
+  cpSync(join(kitDir, "skills/sop-init/scripts/sop-check.mjs"), join(dirRuleDir, "scripts", "sop-check.mjs"));
+  cpSync(join(kitDir, "skills/sop-init/scripts/lib/scan-lib.mjs"), join(dirRuleDir, "scripts", "lib", "scan-lib.mjs"));
+
+  const r = JSON.parse(run(process.execPath, [join(dirRuleDir, "scripts", "sop-check.mjs"), "--json"], { cwd: dirRuleDir }).stdout || "{}");
+  if ((r.fails || []).some((f) => /没有任何 .mdc 规则/.test(f))) {
+    fail("门禁把目录形式的规则判成「没有任何 .mdc 规则」");
+  } else ok();
+  if ((r.fails || []).some((f) => /缺少必要规则文件/.test(f))) {
+    fail("门禁把目录形式的 baseline 判成「缺少必要规则」");
+  } else ok();
+  if ((r.metrics || {}).rulesFileCount !== 1) {
+    fail(`门禁未统计到目录形式规则（rulesFileCount=${(r.metrics || {}).rulesFileCount}，应为 1）`);
+  } else ok();
+  if (!((r.metrics || {}).rulesChars > 0)) {
+    fail("门禁未把目录形式规则计入常驻字符统计（减负指标失真）");
+  } else ok();
+
+  // gen-rules 必须识别目录形式的人工规则，不能盖在它的职责位上
+  const scanR = run(process.execPath, [join(kitDir, "skills/sop-init/scripts/scan-repo.mjs")], { cwd: dirRuleDir });
+  if (scanR.status !== 0) {
+    fail(`scan-repo 在目录形式样本上失败：${(scanR.stderr || scanR.stdout || "").slice(0, 200)}`);
+  } else {
+    const genR = run(process.execPath, [join(kitDir, "skills/sop-init/scripts/gen-rules.mjs"), "--out", dirRuleDir], { cwd: dirRuleDir });
+    if (genR.status !== 0) {
+      fail(`gen-rules 在目录形式样本上失败：${(genR.stderr || genR.stdout || "").slice(0, 200)}`);
+    } else {
+      const humanRule = join(dirRuleDir, ".codebuddy", "rules", "my-baseline", "RULE.mdc");
+      const humanText = readText(humanRule) || "";
+      if (!humanText.includes("金额只用整数分")) {
+        fail("gen-rules 覆盖了目录形式的人工规则");
+      } else ok();
+      if (!existsSync(join(dirRuleDir, ".codebuddy", "rules", "baseline.auto.mdc"))) {
+        fail("gen-rules 未把脚本稿另存为 *.auto.mdc（人工规则存在时应避让）");
+      } else ok();
+    }
+  }
+
+  rmSync(dirRuleDir, { recursive: true, force: true });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

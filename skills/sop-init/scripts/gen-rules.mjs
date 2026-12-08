@@ -14,7 +14,7 @@
 // 用法：node scripts/gen-rules.mjs [--scan <scan.json>] [--out <dir>] [--dry-run]
 // ==============================================================================
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 
 const argv = process.argv.slice(2);
@@ -38,12 +38,55 @@ if (!existsSync(scanPath)) {
 const scan = JSON.parse(readFileSync(scanPath, "utf8"));
 
 const written = [];
+// 人工规则永不覆盖。
+// 项目里可能已有精心写的 .mdc（业务红线、mock 现状、文档索引）——
+// 这些是脚本永远读不出来的项目私有知识，覆盖掉等于毁掉团队积累。
+// 目标已存在时，脚本稿另存为 *.auto.mdc，供人对比后手动取舍。
+const collisions = [];
+
+// 目录形式的规则：.codebuddy/rules/<name>/RULE.mdc
+// CodeBuddy 原生支持这种布局。只查扁平文件会漏掉它，
+// 于是脚本稿会直接盖在人工规则的「职责位」上——
+// 人工铁律被通用初稿挤掉，是最坏的结果。
+//
+// 匹配按「职责位」而非「完全同名」：目录名带 baseline 即视为占用了常驻铁律位
+// （项目常按习惯命名，如 my-baseline / ticket-auction-frontend-baseline）。
+function dirFormOccupies(relPath) {
+  if (!relPath.endsWith(".mdc")) return null;
+  const base = relPath.slice(0, -".mdc".length);
+  const baseName = base.split("/").pop();
+  const rulesRoot = join(outDir, ".codebuddy", "rules");
+  let entries;
+  try { entries = readdirSync(rulesRoot, { withFileTypes: true }); } catch { return null; }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const ruleFile = join(rulesRoot, e.name, "RULE.mdc");
+    if (!existsSync(ruleFile)) continue;
+    if (e.name === baseName || e.name.includes(baseName)) {
+      return `.codebuddy/rules/${e.name}/RULE.mdc`;
+    }
+  }
+  return null;
+}
+
 function emit(relPath, content) {
   const full = join(outDir, relPath);
-  written.push({ path: relPath, chars: content.length, lines: content.split("\n").length });
+  let target = relPath;
+  const dirOccupied = dirFormOccupies(relPath);
+  if (existsSync(full) || dirOccupied) {
+    const ext = relPath.endsWith(".mdc") ? ".mdc" : ".md";
+    const base = relPath.slice(0, relPath.length - ext.length);
+    target = `${base}.auto${ext}`;
+    collisions.push({
+      original: relPath,
+      auto: target,
+      reason: dirOccupied ? `已存在目录形式的人工规则（${dirOccupied}）` : "目标文件已存在",
+    });
+  }
+  written.push({ path: target, chars: content.length, lines: content.split("\n").length });
   if (dryRun) return;
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, content, "utf8");
+  mkdirSync(dirname(join(outDir, target)), { recursive: true });
+  writeFileSync(join(outDir, target), content, "utf8");
 }
 
 function mdcFrontmatter({ description, alwaysApply }) {
@@ -456,6 +499,11 @@ if (dryRun) {
     console.log(`  ✓ ${w.path.padEnd(40)} ${String(w.lines).padStart(4)} 行  ${String(w.chars).padStart(6)} 字符`);
   }
   console.log(`\n合计 ${written.length} 个文件，${written.reduce((s, w) => s + w.chars, 0)} 字符`);
+  if (collisions.length) {
+    console.log("\nℹ️  以下目标已存在（人工规则），脚本稿另存为 *.auto.*：");
+    for (const c of collisions) console.log(`   ${c.original} → ${c.auto}   （${c.reason}）`);
+    console.log("   请人工对比后决定取舍——**人工规则优先，不要用 auto 版覆盖**。");
+  }
   console.log("\n⚠️  还需人工补充（脚本读不出来的部分）：");
   console.log("   1. baseline.mdc 末尾「需要人确认的红线」——业务约定、团队共识");
   console.log("   2. 新增 .codebuddy/rules/traps.mdc —— 踩过的坑与历史陷阱");

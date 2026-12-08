@@ -82,11 +82,35 @@ const entryPath = join(cwd, "CODEBUDDY.md");
 const agentsLegacy = join(cwd, "AGENTS.md");
 const rulesDir = join(cwd, ".codebuddy", "rules");
 
+// 规则文件收集——必须递归。
+//
+// CodeBuddy 原生支持两种规则布局：
+//   扁平： .codebuddy/rules/baseline.mdc
+//   目录： .codebuddy/rules/<name>/RULE.mdc
+// 只扫一层会把目录形式的项目判成「没有任何 .mdc 规则」FAIL，
+// 而且常驻字符统计会漏算——两个错误叠加，v5 最核心的「减负」指标就失真了。
+//
+// 返回相对 rulesDir 的路径（如 "baseline.mdc" / "my-baseline/RULE.mdc"），
+// 便于同时用于存在性判断、内容读取与展示。
+function collectRuleFiles(dir, base = dir, acc = []) {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return acc; }
+  for (const e of entries) {
+    const full = join(dir, e.name);
+    if (e.isDirectory()) {
+      collectRuleFiles(full, base, acc);
+    } else if (e.name.endsWith(".mdc")) {
+      acc.push(relative(base, full).replace(/\\/g, "/"));
+    }
+  }
+  return acc;
+}
+
 const hasEntry = existsSync(entryPath);
 const hasLegacyAgents = existsSync(agentsLegacy);
-const rulesFiles = existsSync(rulesDir)
-  ? readdirSync(rulesDir).filter((f) => f.endsWith(".mdc"))
-  : [];
+const rulesFiles = existsSync(rulesDir) ? collectRuleFiles(rulesDir) : [];
+// 规则文件的绝对路径
+const rulePath = (relPath) => join(rulesDir, relPath);
 
 if (!hasEntry && !hasLegacyAgents) {
   fail("既没有 CODEBUDDY.md 也没有 AGENTS.md——项目尚未初始化 SOP。执行「初始化 SOP」。");
@@ -107,15 +131,34 @@ if (existsSync(v4RulesDir)) {
   }
 }
 
-// 必要规则检查
-const requiredRules = ["baseline.mdc"];
-for (const r of requiredRules) {
-  if (!rulesFiles.includes(r) && hasEntry) {
-    fail(`缺少必要规则文件：.codebuddy/rules/${r}——这是常驻铁律层，缺了门禁形同虚设。`);
-  }
+// 必要规则检查。
+// 判定基准是「有没有常驻铁律层」，不是「文件名是不是 baseline」——
+// 门禁要管的是底线规则在不在，不是它叫什么。
+//
+// CodeBuddy 两种布局都合法：
+//   扁平   .codebuddy/rules/baseline.mdc
+//   目录   .codebuddy/rules/<name>/RULE.mdc
+// 且项目常按自己的习惯命名目录（my-baseline / ticket-auction-baseline 等），
+// 所以目录形式只要求它确实是常驻（alwaysApply: true）。
+const residentRules = rulesFiles.filter((f) => /alwaysApply:\s*true/.test(readText(rulePath(f))));
+if (hasEntry && residentRules.length === 0) {
+  fail("缺少必要规则文件：.codebuddy/rules/ 下没有常驻铁律层（baseline.mdc，或任何 alwaysApply: true 的规则）——常驻规则缺了门禁形同虚设。");
 }
 if (hasEntry && rulesFiles.length === 0) {
   fail(".codebuddy/rules/ 下没有任何 .mdc 规则——规范无处可读。");
+}
+
+// 脚本稿与人工稿并存检查。
+// 迁移器不会覆盖人工规则，脚本稿另存为 *.auto.mdc。
+// 但如果两者都是 alwaysApply: true，内容会重复注入上下文——
+// 而且人工稿通常质量更高（项目私有知识），脚本稿是通用初稿。
+// 所以：常驻层出现 *.auto.* 时必须告警，让人做取舍。
+const autoRules = rulesFiles.filter((f) => f.includes(".auto."));
+if (autoRules.length) {
+  const autoResident = autoRules.filter((f) => /alwaysApply:\s*true/.test(readText(rulePath(f))));
+  if (autoResident.length) {
+    warn(`.codebuddy/rules/ 存在常驻的脚本生成稿（${autoResident.join("、")}）——它与人工规则职责重复，且质量通常更低。请人工对比后删除脚本稿，或把它改成 alwaysApply: false。`);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -183,7 +226,7 @@ const placeholderRe = /\{\{[A-Z0-9_]+\}\}/g;
 const scanTargets = [
   ...(hasEntry ? [entryPath] : []),
   ...(hasLegacyAgents && !hasEntry ? [agentsLegacy] : []),
-  ...rulesFiles.map((f) => join(rulesDir, f)),
+  ...rulesFiles.map((f) => rulePath(f)),
 ];
 for (const p of scanTargets) {
   const hits = readText(p).match(placeholderRe);
@@ -254,7 +297,7 @@ if (!budgetsOff) {
   let onDemandChars = 0;
   let maxRule = { file: "", chars: 0 };
   for (const f of rulesFiles) {
-    const p = join(rulesDir, f);
+    const p = rulePath(f);
     const chars = readText(p).length;
     const t = readText(p);
     const isResident = /alwaysApply:\s*true/.test(t);

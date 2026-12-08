@@ -11,7 +11,7 @@
 // ==============================================================================
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from "fs";
-import { join, relative, extname, basename } from "path";
+import { join, relative, extname, basename, dirname } from "path";
 import {
   collectColorDebt,
   repeatColorRanking,
@@ -489,7 +489,9 @@ facts.repo = {
 
 // ── 输出 ────────────────────────────────────────────────────────────────────
 try {
-  mkdirSync(join(cwd, ".sop"), { recursive: true });
+  // 目录必须跟着 outPath 走，不能硬编码 .sop。
+  // 否则 --out 指向别处时，仍会在项目里凭空建出 .sop/ 目录。
+  mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(facts, null, 2), "utf8");
 } catch (e) {
   console.error("❌ 无法写入扫描结果：" + e.message);

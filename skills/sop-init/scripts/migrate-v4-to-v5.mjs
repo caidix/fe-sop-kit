@@ -14,9 +14,10 @@
 //   node scripts/migrate-v4-to-v5.mjs
 // ==============================================================================
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, copyFileSync, readdirSync } from "fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, copyFileSync, readdirSync, statSync, cpSync, mkdtempSync, rmSync } from "fs";
 import { join, dirname } from "path";
 import { spawnSync } from "child_process";
+import { tmpdir } from "os";
 
 const argv = process.argv.slice(2);
 const DRY = argv.includes("--dry-run");
@@ -51,8 +52,34 @@ if (!hasV4) {
     : "ℹ️  没有检测到 v4.x 的 AGENTS.md / ai-context/rules/，无需迁移。");
   process.exit(0);
 }
-if (hasV5) {
-  console.log("⚠️  同时存在 v5 结构（CODEBUDDY.md 或 .codebuddy/rules/）。");
+// ── 已有 v5 结构的处理 ──────────────────────────────────────────────────────
+// 关键：项目里可能已经有**人工精心写的**原生规则（质量通常远高于脚本生成稿）。
+//   典型例子：ticket-auction 的 baseline RULE.mdc 写了「金额只用整数分」
+//   「生产禁 mock」「接口全是 MSW mock」——这些是脚本永远读不出来的项目私有知识。
+// 所以：**人工规则永不覆盖**，脚本生成的规则另存为不同文件名。
+const existingRules = [];
+if (existsSync(join(cwd, ".codebuddy", "rules"))) {
+  const rdir = join(cwd, ".codebuddy", "rules");
+  for (const f of readdirSafe(rdir)) {
+    const full = join(rdir, f);
+    try {
+      if (statSync(full).isDirectory()) {
+        const ruleFile = join(full, "RULE.mdc");
+        if (existsSync(ruleFile)) existingRules.push({ path: `.codebuddy/rules/${f}/RULE.mdc`, size: readText(ruleFile).length, human: true });
+      } else if (f.endsWith(".mdc")) {
+        existingRules.push({ path: `.codebuddy/rules/${f}`, size: readText(full).length, human: true });
+      }
+    } catch {}
+  }
+}
+const existingRuleNames = new Set(existingRules.map((r) => r.path.split("/").pop()));
+
+if (hasV5 && existingRules.length) {
+  console.log(`ℹ️  检测到已有的原生规则（${existingRules.length} 个），将**原样保留**：`);
+  for (const r of existingRules) console.log(`   · ${r.path}（${r.size} 字符）`);
+  console.log("   脚本生成的规则会另存为 *.auto.mdc，不覆盖人工内容。");
+} else if (hasV5) {
+  console.log("⚠️  已存在 v5 结构（CODEBUDDY.md 或 .codebuddy/rules/）。");
   console.log("   迁移器不会覆盖已有文件。请先人工确认差异，或先备份 v5 侧文件。");
   console.log("   强制继续：--force");
   if (!argv.includes("--force")) process.exit(1);
@@ -62,11 +89,40 @@ if (hasV5) {
 // 扫描失败不阻断迁移：迁移的核心是「把旧内容搬到新载体」，
 // 扫描只是用来生成新 .mdc 的初稿。没有 package.json 的项目
 // （或扫描本身失败）走降级路径——只搬内容，不生成初稿。
+//
+// ⚠️ dry-run 必须真的只读。
+//   早期实现直接调 scan-repo / gen-rules，两个脚本都会写盘，
+//   于是「--dry-run 看计划」实际已经把文件写进项目了——
+//   与本文件第 4 条原则（可先看）直接矛盾，且用户毫不知情。
+//   修法：dry-run 时把产出全部导入暂存区，项目目录一个字节都不动。
+const stageDir = DRY ? mkdtempSync(join(tmpdir(), "sop-migrate-dry-")) : cwd;
+
+// 把项目已有的 v5 产物复制进暂存区。
+// 目的：gen-rules 的碰撞检测（人工规则不覆盖、另存 *.auto.*）
+// 必须看到和真实运行时一样的现状，否则 dry-run 报告的冲突是假的。
+if (DRY) {
+  try {
+    if (existsSync(join(cwd, ".codebuddy", "rules"))) {
+      cpSync(join(cwd, ".codebuddy", "rules"), join(stageDir, ".codebuddy", "rules"), { recursive: true });
+    }
+    if (existsSync(join(cwd, "CODEBUDDY.md"))) {
+      copyFileSync(join(cwd, "CODEBUDDY.md"), join(stageDir, "CODEBUDDY.md"));
+    }
+    if (existsSync(join(cwd, "sop.config.json"))) {
+      copyFileSync(join(cwd, "sop.config.json"), join(stageDir, "sop.config.json"));
+    }
+  } catch (e) {
+    say(`⚠ 无法准备暂存区（${e.message}）——dry-run 报告可能不完整。`);
+  }
+}
+
 say("── 1. 扫描项目 ──");
 const scanner = kitPath("skills", "sop-init", "scripts", "scan-repo.mjs");
 let scanOk = false;
+const scanPath = join(stageDir, ".sop", "scan.json");
 if (existsSync(scanner) && existsSync(join(cwd, "package.json"))) {
-  const scanRes = spawnSync(process.execPath, [scanner], { cwd, encoding: "utf8", timeout: 120000 });
+  // --out 指向暂存区：不写项目目录
+  const scanRes = spawnSync(process.execPath, [scanner, "--out", scanPath], { cwd, encoding: "utf8", timeout: 120000 });
   if (scanRes.status === 0) {
     scanOk = true;
     say(scanRes.stdout.trim());
@@ -83,7 +139,8 @@ say("");
 say("── 2. 生成 v5 规则文件 ──");
 if (scanOk) {
   const gen = kitPath("skills", "sop-init", "scripts", "gen-rules.mjs");
-  const genRes = spawnSync(process.execPath, [gen, "--out", cwd], { cwd, encoding: "utf8", timeout: 60000 });
+  // --scan / --out 都指向暂存区：真实项目在 dry-run 下零写入
+  const genRes = spawnSync(process.execPath, [gen, "--scan", scanPath, "--out", stageDir], { cwd, encoding: "utf8", timeout: 60000 });
   if (genRes.status === 0) {
     say(genRes.stdout.trim());
   } else {
@@ -126,7 +183,8 @@ function mdcFrontmatter({ description, alwaysApply }) {
 
 if (existsSync(legacyRules)) {
   const v4Files = readdirSafe(legacyRules).filter((f) => f.endsWith(".md"));
-  const rulesOut = join(cwd, ".codebuddy", "rules");
+  // 文件操作指向 stageDir（dry-run 时是暂存区），计划里展示的仍是项目相对路径
+  const rulesOut = join(stageDir, ".codebuddy", "rules");
 
   for (const t of TOPIC_MAP) {
     const relevant = t.sources.filter((s) => v4Files.includes(s));
@@ -160,7 +218,17 @@ if (existsSync(legacyRules)) {
 
     // 小文件 → 并入目标 .mdc
     if (!small.length) continue;
-    const targetPath = join(rulesOut, t.target);
+
+    // 归并目标的选择：
+    //   若 gen-rules 因碰撞另存了 *.auto.mdc（说明目标位置已有人工规则），
+    //   就并进 auto 稿——绝不污染人工写的规则。
+    //   否则并入正常目标。
+    const normalPath = join(rulesOut, t.target);
+    const autoPath = join(rulesOut, t.target.replace(/\.mdc$/, ".auto.mdc"));
+    const useAuto = existsSync(autoPath);
+    const targetPath = useAuto ? autoPath : normalPath;
+    const targetDisplay = `.codebuddy/rules/${useAuto ? t.target.replace(/\.mdc$/, ".auto.mdc") : t.target}`;
+
     let base = existsSync(targetPath) ? readFileSync(targetPath, "utf8") : "";
     if (!base) continue;
 
@@ -168,13 +236,13 @@ if (existsSync(legacyRules)) {
       `<!-- 以下内容来自 v4 的 rules/${name}，请按主题重新拆分 -->\n\n${body}`
     );
     base += `\n\n---\n\n## ${t.label}（自 v4 迁移，待拆分）\n\n` + chunks.join("\n\n---\n\n");
-    planAdd("merge", `ai-context/rules/${small.map((s) => s.name).join(", ")}`, `.codebuddy/rules/${t.target}`,
+    planAdd("merge", `ai-context/rules/${small.map((s) => s.name).join(", ")}`, targetDisplay,
       "内容归并，待人工按主题拆分");
     if (!DRY) {
       mkdirSync(dirname(targetPath), { recursive: true });
       writeFileSync(targetPath, base, "utf8");
     }
-    say(`  ↳ ${small.map((s) => s.name).join(", ")} → .codebuddy/rules/${t.target}（${small.length} 块，待拆分）`);
+    say(`  ↳ ${small.map((s) => s.name).join(", ")} → ${targetDisplay}（${small.length} 块，待拆分）`);
   }
 }
 
@@ -290,6 +358,8 @@ if (DRY) {
   console.log("── dry-run 计划（未写入任何文件）──");
   for (const p of plan) console.log(`  ${p.type.padEnd(8)} ${p.from} → ${p.to}${p.note ? "  // " + p.note : ""}`);
   console.log(`\n共 ${plan.length} 项操作。去掉 --dry-run 执行。`);
+  // 暂存区只用于演练，随手清掉——不留垃圾在系统 temp 里
+  try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
 } else {
   console.log(`── 迁移完成（${plan.length} 项操作）──`);
   console.log("");
