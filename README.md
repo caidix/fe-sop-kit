@@ -14,7 +14,7 @@
 | 通用方法论 | 复制进每个项目 | 用户级 `sop-work`，装一次 |
 | 门禁触发 | 靠人记得敲命令 | **Stop hook + CI 双通道** |
 | 存量债 | 只报数字，越积越多 | **基线制**：存量豁免，新增判 FAIL 拦住 |
-| 自检 | 40 条静态断言 | **96 项行为测试**（真跑脚本） |
+| 自检 | 40 条静态断言 | **117 项行为测试**（真跑脚本）+ 静态卫生检查 |
 
 设计哲学借鉴 [cursor/plugins · pstack](https://github.com/cursor/plugins/tree/main/harness/pstack)：
 **规则要短到能被引用，经验要编码进结构而不是文字。**
@@ -235,11 +235,23 @@ scripts/
 node scripts/kit-self-check.mjs
 ```
 
-96 项**行为测试**——真跑 scan-repo / gen-rules / sop-check / Stop hook / 迁移器，断言输出而非源码文本。
+**117 项行为测试**——真跑 scan-repo / gen-rules / sop-check / Stop hook / 迁移器，断言输出而非源码文本。
 
 > v4.x 的自检全是静态断言（grep 源码），能验证"脚本里写了 `git ls-remote`"，
 > 但验证不了"这个 `git ls-remote` 真的能跑通"。v4.5 修的 `regressionGuards` 数组 bug
 > 本质是行为 bug，却被静态断言漏掉。**能跑出来的，就不要去 grep。**
+
+另有一组**静态卫生检查**（4 类规则，逐文件逐符号计数）：
+
+| 检查 | 抓什么 | 为什么只能 grep |
+|---|---|---|
+| NUL 字节 | 源码被 git/grep 当二进制，改动无法 review | 脚本照常跑通，**不报错** |
+| 未使用的 import | AI 读源码时被误导，以为那段逻辑有用 | 同上，跑起来没差别 |
+| 未使用的顶层变量 | 同上 | 同上 |
+| 未使用的顶层函数 | 同上 | 同上 |
+
+这四类问题的共性是：**它们不改变运行结果，所以行为测试永远抓不到**。
+不 grep 就只能靠人眼，而人眼不会注意到"这个 import 从没用过"。
 
 ---
 
@@ -294,9 +306,16 @@ node <临时目录>/skills/sop-init/scripts/migrate-v4-to-v5.mjs
 - `install.sh` 交互面板的 Skill 列表改为从 `SELF_SKILLS` 自动生成（此前手抄一份，只列 2 个且都是废弃的）
 - `install.sh` 增加 HOME 守卫：目标路径非绝对路径时明确报错，不再在当前目录造畸形目录树
 - 重画架构图为 v5.0 三层结构（此前是 v4 图，含已废弃的 `ui-skill-router` 与 L0-L3 判级）
+- 清理 6 处死代码：`migrate-v4-to-v5.mjs` 的 `existingRuleNames`、`sop-check.mjs` 的
+  `basename` / `repeatColorRanking`、`scan-repo.mjs` 的 `allDeps` / `cssVarFiles`、
+  `scan-lib.mjs` 的 `stripLineComment`
+- 消除 `scan-lib.mjs` 的 NUL 字节——它用 NUL 当正则替换的哨兵，导致该文件在 git 里
+  彻底不可 review（改动只显示 "Binary files differ"），在 grep 里也搜不到任何行
 
 **自检**
 - 从 40 条静态断言 → 117 项行为测试（新增：真跑 `install.sh` 到沙箱 HOME，断言实际磁盘结果）
+- 新增 4 类静态卫生检查：NUL 字节、未使用的 import、未使用的顶层变量、未使用的顶层函数
+  —— 这四类**不改变运行结果**，行为测试抓不到，只能 grep 源码
 
 ### v4.5 及更早
 

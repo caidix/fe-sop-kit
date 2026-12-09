@@ -79,8 +79,12 @@ buildSandbox();
 //   · 未使用的 import/变量 → AI 读源码时被误导，以为那段逻辑有用。
 //   · NUL 字节 → git 视文件为二进制，改动永远只显示 "Binary files differ"，
 //     无法 review、无法 blame、无法定位是哪一行改的。
-//     实测：scan-lib.mjs 曾用 NUL 当正则替换的哨兵，代价就是这个文件整整
-//     一年没人能改（改了对不上 diff，只能重写整个文件）。
+//     实测：scan-lib.mjs 曾用 NUL 当正则替换的哨兵，代价是这个文件在 git
+//     里彻底不可 review——改一行也只能重写整个文件。
+//
+// 扫描范围：sop-init/scripts、scripts、templates/hooks 下的 .mjs。
+//   刻意**不含** skills/sop-init-frontend/_archive/——那是 v4 历史快照，
+//   不参与安装、不该被维护。扫它会诱导人去改归档，反而破坏归档的意义。
 {
   const scriptFiles = [
     ...walk(join(kitDir, "skills", "sop-init", "scripts")),
@@ -119,6 +123,21 @@ buildSandbox();
       const name = dm[1];
       const uses = (src.match(new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g")) || []).length;
       if (uses <= 1) fail(`${rel} 声明了未使用的顶层变量 ${name}`);
+      else ok();
+    }
+
+    // 0.4 不得有未使用的**非导出**顶层函数
+    //     只查 function 声明（不查箭头函数——箭头函数常被当作值传递，
+    //     静态判断不可靠）。export function 一律跳过：它对外暴露，
+    //     可能被本仓库其他文件导入使用（本文件内只出现 1 次是正常的）。
+    //     实测：漏掉这一条会漏掉 scan-lib.mjs 里的 stripLineComment——
+    //     一个从未被调用的导出函数，纯靠 import/变量两条规则抓不到。
+    const funcRe = /^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm;
+    let fm;
+    while ((fm = funcRe.exec(src))) {
+      const name = fm[1];
+      const uses = (src.match(new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g")) || []).length;
+      if (uses <= 1) fail(`${rel} 声明了未使用的顶层函数 ${name}`);
       else ok();
     }
   }

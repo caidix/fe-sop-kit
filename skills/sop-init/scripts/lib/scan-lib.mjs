@@ -24,11 +24,6 @@ export const CSS_VAR_DEF_RE = /(--[A-Za-z0-9_-]+|@[A-Za-z0-9_-]+|\$[A-Za-z0-9_-]
 
 const HEX_ONLY_RE = /^#[0-9a-fA-F]{3,8}$/;
 
-/** 去掉行注释后的代码（用于避免注释里的示例文字误报） */
-export function stripLineComment(line) {
-  return line.replace(/^\s*\/\/.*$/, "").replace(/\/\/.*$/, "");
-}
-
 /** 样式文件里的注释行（整行注释） */
 export function isCommentLine(line) {
   const t = line.trim();
