@@ -72,7 +72,6 @@ if (existsSync(join(cwd, ".codebuddy", "rules"))) {
     } catch {}
   }
 }
-const existingRuleNames = new Set(existingRules.map((r) => r.path.split("/").pop()));
 
 if (hasV5 && existingRules.length) {
   console.log(`ℹ️  检测到已有的原生规则（${existingRules.length} 个），将**原样保留**：`);

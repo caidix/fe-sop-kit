@@ -72,6 +72,59 @@ function buildSandbox() {
 buildSandbox();
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 0. 静态卫生：死代码与二进制污染
+// ═══════════════════════════════════════════════════════════════════════════
+// 这类问题不会被任何行为测试抓到——脚本照常跑通，只是白占一份认知负担。
+// 但它们有真实代价：
+//   · 未使用的 import/变量 → AI 读源码时被误导，以为那段逻辑有用。
+//   · NUL 字节 → git 视文件为二进制，改动永远只显示 "Binary files differ"，
+//     无法 review、无法 blame、无法定位是哪一行改的。
+//     实测：scan-lib.mjs 曾用 NUL 当正则替换的哨兵，代价就是这个文件整整
+//     一年没人能改（改了对不上 diff，只能重写整个文件）。
+{
+  const scriptFiles = [
+    ...walk(join(kitDir, "skills", "sop-init", "scripts")),
+    ...walk(join(kitDir, "scripts")),
+    ...walk(join(kitDir, "templates", "hooks")),
+  ].filter((f) => f.endsWith(".mjs"));
+
+  for (const f of scriptFiles) {
+    const rel = relative(kitDir, f).replace(/\\/g, "/");
+    const src = readText(f) || "";
+
+    // 0.1 不得含 NUL 字节（会让 git/grep 把源码当二进制）
+    const nul = Buffer.from(src, "utf8").filter((b) => b === 0).length;
+    if (nul > 0) fail(`${rel} 含 ${nul} 个 NUL 字节——git/grep 会视其为二进制，改动无法 review`);
+    else ok();
+
+    // 0.2 不得有未使用的具名 import
+    const importRe = /import\s*\{([^}]+)\}\s*from\s*["'][^"']+["']/g;
+    let im;
+    while ((im = importRe.exec(src))) {
+      for (const raw of im[1].split(",")) {
+        const name = raw.trim().split(/\s+as\s+/).pop()?.trim();
+        if (!name) continue;
+        // 出现次数 <= 1 表示只有 import 本身用到它
+        const uses = (src.match(new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g")) || []).length;
+        if (uses <= 1) fail(`${rel} 导入了未使用的 ${name}`);
+        else ok();
+      }
+    }
+
+    // 0.3 不得有声明后从未使用的顶层变量
+    //     只查「单行 const/let = 简单值」这种最确定的形态，避免误报。
+    const declRe = /^(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=/gm;
+    let dm;
+    while ((dm = declRe.exec(src))) {
+      const name = dm[1];
+      const uses = (src.match(new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g")) || []).length;
+      if (uses <= 1) fail(`${rel} 声明了未使用的顶层变量 ${name}`);
+      else ok();
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 1. 结构完整性
 // ═══════════════════════════════════════════════════════════════════════════
 const REQUIRED_DIRS = [

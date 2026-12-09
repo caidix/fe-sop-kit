@@ -28,9 +28,9 @@
 // ==============================================================================
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from "fs";
-import { join, relative, extname, basename } from "path";
+import { join, relative, extname } from "path";
 import { spawnSync } from "child_process";
-import { collectColorDebt, repeatColorRanking, makeColorAllowChecker, globToRegExp } from "./lib/scan-lib.mjs";
+import { collectColorDebt, makeColorAllowChecker, globToRegExp } from "./lib/scan-lib.mjs";
 
 const KIT_VERSION = "5.0";
 const SCRIPT_VERSION = "5.0";

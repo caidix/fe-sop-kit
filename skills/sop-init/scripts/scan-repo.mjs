@@ -110,7 +110,6 @@ facts.package = {
 };
 
 // ── 2. 构建工具与框架 ───────────────────────────────────────────────────────
-const allDeps = [...facts.package.deps, ...facts.package.devDeps];
 // 依赖**对象**：版本号在这里，facts.package.deps 只是包名列表。
 // 带 scope 的包名本身含 "@"，不能用 split("@")（会切错位置）。
 const depVersionMap = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
@@ -203,10 +202,6 @@ const tokenCandidates = [
 const tokenSrc = tokenCandidates.find((c) => existsSync(join(cwd, c.file)));
 
 // CSS 变量定义（--color-xxx / --spacing-xxx）
-const cssVarFiles = styleFiles.filter((f) => {
-  const t = readText(f);
-  return /--[a-z0-9-]+:\s*[^;]+;/.test(t) && /var\(--/.test(t);
-});
 const cssVarNames = new Set();
 for (const f of styleFiles.slice(0, 200)) {
   const t = readText(f);
