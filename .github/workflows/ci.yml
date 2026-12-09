@@ -1,0 +1,81 @@
+# CI：让 kit 自己的检查自动执行
+#
+# 为什么这个文件必须存在：
+#   这个 kit 教别人「检查不被自动执行等于没有检查」——
+#   那它自己的检查就不能只靠人记得手动敲。
+#
+#   真实教训：air-chat 有严格 ESLint，同步 kit 的门禁脚本时
+#   抓出了 kit 里 3 处死变量（rulesTotal / limit / 多余转义）。
+#   那 3 处问题在 kit 里存在了很久没被发现——
+#   因为 kit 自己既没有 lint 配置，也没有 CI，
+#   117 项自检全靠手动跑。
+#
+#   换句话说：kit 当时正在教别人「接 CI」，自己却没接。
+#
+# 两道检查：
+#   1. npm test → kit-self-check.mjs（行为测试 + 静态卫生检查）
+#   2. npm run lint → ESLint（只拦真实缺陷，不拦风格洁癖）
+#
+# 为什么不用 --strict：
+#   自检里没有任何「能力缺失」类检查需要阻断——
+#   kit 是工具包，不是被治理的项目，不需要 CODEBUDDY.md。
+
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+# 同一分支的连续推送只跑最新一次，避免占用 CI 资源
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: 自检 + Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: Lint（只拦真实缺陷）
+        run: npm run lint
+
+      - name: 自检（行为测试 + 静态卫生）
+        run: npm test
+
+      # ── 安装器冒烟测试 ──
+      # 自检里已经跑了 install.sh 的真实执行（沙箱 HOME），
+      # 但那只在有 Git Bash 的环境里跑。CI 是 Linux，
+      # 正好可以验证「Linux 上装出来的目录结构是对的」。
+      - name: 安装器冒烟（Linux）
+        run: |
+          export HOME="$RUNNER_TEMP/fakehome"
+          mkdir -p "$HOME"
+          bash scripts/install.sh --all
+          test -d "$HOME/.workbuddy/skills/sop-work" || { echo "❌ sop-work 未安装"; exit 1; }
+          test -d "$HOME/.workbuddy/skills/sop-init" || { echo "❌ sop-init 未安装"; exit 1; }
+          test -d "$HOME/.workbuddy/skills/sop-verify" || { echo "❌ sop-verify 未安装"; exit 1; }
+          # _archive 绝不能进用户目录——归档里的 v4 模板会被 AI 读到
+          if [ -d "$HOME/.workbuddy/skills/sop-init-frontend/_archive" ]; then
+            echo "❌ _archive 被装进了用户目录"
+            exit 1
+          fi
+          # 已移除的 Skill 绝不能残留
+          if [ -d "$HOME/.workbuddy/skills/ui-skill-router" ]; then
+            echo "❌ 已废弃的 ui-skill-router 仍被安装"
+            exit 1
+          fi
+          echo "✔ 安装器冒烟通过"

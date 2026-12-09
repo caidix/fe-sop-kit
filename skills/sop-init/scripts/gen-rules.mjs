@@ -16,6 +16,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from "fs";
 import { join, dirname } from "path";
+import { renderDebtSections } from "./lib/scan-lib.mjs";
 
 const argv = process.argv.slice(2);
 function arg(name, dflt) {
@@ -313,35 +314,20 @@ debtLines.push("> 本文件是**基线**，不是待办清单。新增同类问�
 debtLines.push("> 存量数字只应下降，不应上升。");
 debtLines.push("");
 
-if (scan.debt.totalColorCount > 0) {
-  debtLines.push("## 硬编码色值");
-  debtLines.push("");
-  debtLines.push(`| 位置 | 数量 |`);
-  debtLines.push(`|---|---|`);
-  debtLines.push(`| 样式层 | ${scan.debt.styleColorCount} |`);
-  debtLines.push(`| 代码层 | ${scan.debt.codeColorCount} |`);
-  debtLines.push(`| **合计** | **${scan.debt.totalColorCount}** |`);
-  debtLines.push("");
-  if (scan.debt.repeatColors.length) {
-    debtLines.push("重复色值（出现 ≥2 次，应提升为 token）：");
-    debtLines.push("");
-    debtLines.push("| 色值 | 次数 |");
-    debtLines.push("|---|---|");
-    for (const r of scan.debt.repeatColors.slice(0, 8)) {
-      debtLines.push(`| \`${r.value}\` | ${r.count} |`);
-    }
-    debtLines.push("");
-  }
-}
-
-if (scan.debt.consoleCount > 0 || scan.debt.anyCount > 0) {
-  debtLines.push("## 代码熵");
-  debtLines.push("");
-  debtLines.push(`- \`console.*\`：${scan.debt.consoleCount} 处`);
-  debtLines.push(`- \`any\`：${scan.debt.anyCount} 处`);
-  debtLines.push("");
-}
-
+// 数字区块由 scan-lib 统一渲染——与 sop-check --refresh 用的是同一个函数。
+// 早期版本两边各写一遍，导致 debt.mdc 与 baseline.json 永久不同步
+// （air-chat 实测：debt.mdc 写 87，基线/门禁实测 84）。
+// 一份输入必然一份输出，两处不可能再分叉。
+const debtNumbers = renderDebtSections({
+  styleColorCount: scan.debt.styleColorCount,
+  codeColorCount: scan.debt.codeColorCount,
+  totalColorCount: scan.debt.totalColorCount,
+  consoleCount: scan.debt.consoleCount,
+  anyCount: scan.debt.anyCount,
+}, scan.debt.repeatColors);
+// 全空时不要 push 空串——那会让最终输出多出一个空行，
+// 与 v5.0 之前的输出产生无意义的差异（diff 噪声）。
+if (debtNumbers) debtLines.push(debtNumbers);
 if (scan.debt.oversizedFiles.length) {
   debtLines.push("## 超长文件");
   debtLines.push("");

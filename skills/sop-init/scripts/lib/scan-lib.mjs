@@ -161,3 +161,267 @@ export function globToRegExpSource(g) {
 export function globToRegExp(g) {
   return new RegExp("^" + globToRegExpSource(g) + "$");
 }
+
+// ── debt.mdc 数字区块 ───────────────────────────────────────────────────────
+//
+// 为什么抽到这里：
+//   debt.mdc 里的数字是「给人看的存量债账本」，而 .sop/baseline.json 是
+//   「机器判回归用的基线」。两者是同一份现实的两处投影。
+//
+//   v5.0 的 bug：gen-rules 从 scan.json 渲染 debt.mdc（一次性快照），
+//   而 sop-check --refresh 只更新 baseline.json，从不回头改 debt.mdc。
+//   于是代码改了、baseline 自动收敛了，debt.mdc 里的数字却永远停在生成那一刻——
+//   air-chat 实测 debt.mdc 写 87，门禁实测 84，差 3 处。
+//   这不是小数点问题：**一个会骗人的账本比没有账本更糟**，
+//   因为人和 AI 都会拿它当依据做判断（"还剩 87 处，清理压力不大"）。
+//
+//   修法不是让两边各自实现一遍渲染（那等于把分叉固化下来），
+//   而是把渲染收进本模块：gen-rules 生成时用它，sop-check --refresh 刷新时也用它。
+//   同一份输入必然得到同一份输出，两处不可能再分叉。
+
+/**
+ * 从 debt.mdc 的 Markdown 文本里解析出存量数字。
+ *
+ * 只解析「脚本生成的数字区块」——这些区块的格式由 renderDebtSections 固定，
+ * 人工补充的内容（表格、说明）不在解析范围内，因此不会被误读。
+ *
+ * @param {string} text  debt.mdc 全文
+ * @returns {{ styleColorCount: number|null, codeColorCount: number|null,
+ *             totalColorCount: number|null, consoleCount: number|null,
+ *             anyCount: number|null }}
+ */
+export function parseDebtNumbers(text) {
+  const num = (re) => {
+    const m = text.match(re);
+    if (!m) return null;
+    const v = parseInt(m[1], 10);
+    return Number.isFinite(v) ? v : null;
+  };
+  return {
+    styleColorCount: num(/\|\s*样式层\s*\|\s*(\d+)\s*\|/),
+    codeColorCount: num(/\|\s*代码层\s*\|\s*(\d+)\s*\|/),
+    totalColorCount: num(/\|\s*\*\*合计\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|/),
+    consoleCount: num(/`console\.\*`[：:]\s*(\d+)\s*处/),
+    anyCount: num(/`any`[：:]\s*(\d+)\s*处/),
+  };
+}
+
+/**
+ * 渲染 debt.mdc 的数字区块（色值表 + 代码熵）。
+ *
+ * 只产出「数字区块」，不产出整个文件——因为 debt.mdc 里还有强制层、CI、
+ * 超长文件等区块，那些内容与存量数字无关，不该被 refresh 顺手改掉。
+ * 人工在文件里补充的任何内容也原样保留。
+ *
+ * @param {{ styleColorCount:number, codeColorCount:number, totalColorCount:number,
+ *           consoleCount:number, anyCount:number }} d
+ * @param {{ value:string, count:number }[]} [repeatColors] 重复色值排名（可选）
+ * @returns {string}
+ */
+export function renderDebtSections(d, repeatColors = []) {
+  const out = [];
+  if (d.totalColorCount > 0) {
+    out.push("## 硬编码色值");
+    out.push("");
+    out.push("| 位置 | 数量 |");
+    out.push("|---|---|");
+    out.push(`| 样式层 | ${d.styleColorCount} |`);
+    out.push(`| 代码层 | ${d.codeColorCount} |`);
+    out.push(`| **合计** | **${d.totalColorCount}** |`);
+    out.push("");
+    if (repeatColors.length) {
+      out.push("重复色值（出现 ≥2 次，应提升为 token）：");
+      out.push("");
+      out.push("| 色值 | 次数 |");
+      out.push("|---|---|");
+      for (const r of repeatColors.slice(0, 8)) {
+        out.push(`| \`${r.value}\` | ${r.count} |`);
+      }
+      out.push("");
+    }
+  }
+  if (d.consoleCount > 0 || d.anyCount > 0) {
+    out.push("## 代码熵");
+    out.push("");
+    out.push(`- \`console.*\`：${d.consoleCount} 处`);
+    out.push(`- \`any\`：${d.anyCount} 处`);
+    out.push("");
+  }
+  return out.join("\n");
+}
+
+/**
+ * 把 debt.mdc 里已存在的数字区块替换为新值。
+ *
+ * 用「按行匹配区块标题 → 重写该区块」的方式，而不是全文正则替换：
+ *   - 人工在文件里加的表格、说明、注释一律保留；
+ *   - 区块不存在时不凭空插入（避免把一个精简过的 debt.mdc 撑回模板形态）。
+ *
+ * @param {string} text    debt.mdc 原文
+ * @param {object} d       新数字（同 renderDebtSections 的入参）
+ * @returns {string} 更新后的文本
+ */
+/**
+ * 把 debt.mdc 里的数字区块更新为新值。
+ *
+ * 用「按行匹配区块标题 → 重写该区块」的方式，而不是全文正则替换：
+ *   - 人工在文件里加的表格、说明、注释一律保留；
+ *   - 区块缺失时**会补上**——见下方「为什么必须补」。
+ *
+ * 为什么必须补区块（而不是只替换已有的行）：
+ *   早期版本只做「替换已存在的行」，于是账本里少了整个区块时，
+ *   refresh 会静默跳过——账本继续缺项，而门禁判它「通过」。
+ *   实测：删掉 debt.mdc 的「## 代码熵」区块后跑 refresh，
+ *   账本里 console 出现 0 次，门禁照样 ✔ 通过。
+ *
+ *   漏项比数字错更危险：数字错读者会怀疑，漏项读者根本不会知道有这回事
+ *   （账本没提 console，读者就以为这块是干净的）。
+ *   账本是「当前事实的投影」——现实中存在的东西，账本必须提到。
+ *
+ * @param {string} text    debt.mdc 原文
+ * @param {object} d       新数字（同 renderDebtSections 的入参）
+ * @returns {string} 更新后的文本
+ */
+export function updateDebtNumbers(text, d) {
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  let i = 0;
+  // 各区块的存在状态：
+  //   标题在不在 —— 决定是「就地填」还是「文末追加」
+  //   内容行在不在 —— 决定要不要补行
+  let hasColorSection = false;
+  let hasEntropySection = false;
+  let hasEntropyRows = false;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // ── 色值区块 ──
+    if (/^##\s*硬编码色值\s*$/.test(line)) {
+      hasColorSection = true;
+      out.push(line);
+      i++;
+      // 标题与表格之间的内容（空行、表头）原样保留
+      while (i < lines.length && !/^\|/.test(lines[i])) {
+        out.push(lines[i]);
+        i++;
+      }
+      // 表格行：只替换「样式层 / 代码层 / 合计」三行的数字
+      while (i < lines.length && /^\|/.test(lines[i])) {
+        const row = lines[i];
+        if (/^\|\s*样式层\s*\|/.test(row)) {
+          out.push(`| 样式层 | ${d.styleColorCount} |`);
+        } else if (/^\|\s*代码层\s*\|/.test(row)) {
+          out.push(`| 代码层 | ${d.codeColorCount} |`);
+        } else if (/^\|\s*\*\*合计\*\*/.test(row)) {
+          out.push(`| **合计** | **${d.totalColorCount}** |`);
+        } else out.push(row);
+        i++;
+      }
+      continue;
+    }
+
+    // ── 代码熵区块 ──
+    if (/^##\s*代码熵\s*$/.test(line)) {
+      hasEntropySection = true;
+      out.push(line);
+      i++;
+      // 区块内容到下一个 ## 标题为止
+      while (i < lines.length && !/^##\s/.test(lines[i])) {
+        const l = lines[i];
+        if (/^-\s*`console\.\*`/.test(l)) {
+          out.push(`- \`console.*\`：${d.consoleCount} 处`);
+          hasEntropyRows = true;
+        } else if (/^-\s*`any`/.test(l)) {
+          out.push(`- \`any\`：${d.anyCount} 处`);
+          hasEntropyRows = true;
+        } else out.push(l);
+        i++;
+      }
+      continue;
+    }
+
+    // ── 游离的 console/any 行（没有区块标题时也要能更新）──
+    if (/^-\s*`console\.\*`/.test(line)) {
+      out.push(`- \`console.*\`：${d.consoleCount} 处`);
+      hasEntropyRows = true;
+      i++;
+      continue;
+    }
+    if (/^-\s*`any`/.test(line)) {
+      out.push(`- \`any\`：${d.anyCount} 处`);
+      hasEntropyRows = true;
+      i++;
+      continue;
+    }
+
+    out.push(line);
+    i++;
+  }
+
+  const needColor = d.totalColorCount > 0;
+  const needEntropy = d.consoleCount > 0 || d.anyCount > 0;
+
+  // ── 情况 2：区块标题在，但内容行不在 → 就地填进那个区块 ──
+  //
+  // 实测踩过的坑：只看标题会以为区块齐全，于是不补，
+  // 账本里「## 代码熵」标题下空着，读者以为这块是干净的。
+  // 必须区别于情况 3——另起一个同名标题会得到「空标题 + 满标题」两份。
+  if (needEntropy && hasEntropySection && !hasEntropyRows) {
+    const filled = [];
+    for (let k = 0; k < out.length; k++) {
+      const l = out[k];
+      filled.push(l);
+      if (!/^##\s*代码熵\s*$/.test(l)) continue;
+      // 跳过标题后原有的空行——它们原本是「给内容让位」的占位。
+      // 不吃掉的话，填入内容后会多出连续空行（实测出现过 3 个）。
+      while (k + 1 < out.length && out[k + 1].trim() === "") k++;
+      filled.push("");
+      filled.push(`- \`console.*\`：${d.consoleCount} 处`);
+      filled.push(`- \`any\`：${d.anyCount} 处`);
+      filled.push("");
+    }
+    out.length = 0;
+    out.push(...filled);
+  }
+
+  // ── 情况 3：整个区块都没有 → 追加到文末 ──
+  //
+  // 放文末的理由：账本的区块顺序（色值 → 代码熵 → 超长文件 → 强制层 → CI）
+  // 是给人读的阅读顺序；插到中间会打乱顺序，也更容易撞上人工区块。
+  // 文末追加对已有内容零扰动，是最保守的改法。
+  const appendColor = needColor && !hasColorSection;
+  const appendEntropy = needEntropy && !hasEntropySection;
+
+  if (appendColor || appendEntropy) {
+    // 剥掉尾部空行。
+    //
+    // 注意：split 之后，原文末尾的换行会变成最后一个空字符串元素。
+    // 直接 pop 掉它，再 push("") 补回，最终 join 出来就是原文末尾
+    // 换行 + 一个额外空行 → 出现「\n\n\n」（实测：账本里出现连续 3 个空行）。
+    //
+    // 正确做法：剥掉所有尾部空元素，然后统一 push 一个空行作为分隔，
+    // 最后再 push 一个空元素代表文件末尾的换行。
+    while (out.length && out[out.length - 1].trim() === "") out.pop();
+    if (out.length) out.push("");   // 与已有内容之间隔一个空行
+    if (appendColor) {
+      out.push("## 硬编码色值");
+      out.push("");
+      out.push("| 位置 | 数量 |");
+      out.push("|---|---|");
+      out.push(`| 样式层 | ${d.styleColorCount} |`);
+      out.push(`| 代码层 | ${d.codeColorCount} |`);
+      out.push(`| **合计** | **${d.totalColorCount}** |`);
+    }
+    if (appendEntropy) {
+      if (appendColor) out.push("");
+      out.push("## 代码熵");
+      out.push("");
+      out.push(`- \`console.*\`：${d.consoleCount} 处`);
+      out.push(`- \`any\`：${d.anyCount} 处`);
+    }
+    out.push("");   // 文件末尾的换行
+  }
+
+  return out.join("\n");
+}

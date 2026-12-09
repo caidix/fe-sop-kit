@@ -17,6 +17,7 @@
 
 import { readFileSync, existsSync, readdirSync, statSync, mkdirSync, writeFileSync, rmSync, cpSync } from "node:fs";
 import { join, relative, basename } from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 
@@ -676,6 +677,228 @@ resetRules();
   } catch (e) {
     fail(`--refresh --json 的 stdout 不是纯 JSON：${(refreshJson.stdout || "").slice(0, 120)}`);
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 8b-2. 存量债账本（debt.mdc）与实际必须一致
+//
+// 背景：debt.mdc 是「给人看的存量账本」，.sop/baseline.json 是「机器判回归用的基线」。
+// 两者是同一份现实的两处投影。
+//
+// v5.0 的缺陷：gen-rules 从 scan.json 渲染 debt.mdc（一次性快照），
+// sop-check --refresh 只更新 baseline.json，从不回头改 debt.mdc。
+// 于是代码改了、基线自动收敛了，账本却永远停在生成那一刻。
+// air-chat 实测账本写 87 处 console，门禁实测 84 处。
+//
+// 为什么必须 FAIL：会骗人的账本比没有账本更糟——
+// 人和 AI 都拿它当判断依据（"还剩 87 处，清理压力不大"），而它已经不准了。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const debtPath = join(sandbox, ".codebuddy", "rules", "debt.mdc");
+
+  // 前提：沙箱里必须有 console 和 any，否则「代码熵」区块根本不会被渲染
+  // （renderDebtSections 在两个数都为 0 时不产出该区块），
+  // 账本里就找不到 console 数字，下面的断言会恒失败。
+  // 造一处 console + 一处 any，写进真实的源码文件。
+  const btnPath = join(sandbox, "src", "components", "Button.tsx");
+  const btnOrig = readText(btnPath);
+  writeFileSync(btnPath,
+    btnOrig + `\nexport function debug(): void {\n  console.log("x");\n  const y: any = 1;\n  void y;\n}\n`, "utf8");
+
+  const debtOrig = readText(debtPath);
+
+  // --refresh 必须同步账本，且账本数字必须与基线一致。
+  run(process.execPath, [projectChecker, "--refresh"], { cwd: sandbox });
+  const afterRefresh = readText(debtPath);
+  const baseNow = readJSON(join(sandbox, ".sop", "baseline.json")) || {};
+  if (!/- `console\.\*`：\d+ 处/.test(afterRefresh)) {
+    fail("--refresh 后账本里找不到 console 数字——账本同步没生效");
+  } else ok();
+
+  // 前提检查：基线里 console 必须 > 0，否则下面的对比没有区分度。
+  if (!(Number(baseNow.consoleCount) > 0)) {
+    fail(`测试前提不成立：基线 console=${baseNow.consoleCount}，应为正数`);
+  } else ok();
+
+  // 账本数字必须等于基线数字（同一份现实的两处投影）。
+  const ledgerConsole = Number((/`console\.\*`：(\d+) 处/.exec(afterRefresh) || [])[1]);
+  if (ledgerConsole !== Number(baseNow.consoleCount)) {
+    fail(`账本 console(${ledgerConsole}) 与基线(${baseNow.consoleCount}) 不一致——两处投影必须同源`);
+  } else ok();
+
+  // 账本比现实乐观（写少了）→ 必须 FAIL。
+  // 这是 v4 的老毛病：账面好看，实际在烂。
+  const optimistic = afterRefresh.replace(/- `console\.\*`：\d+ 处/, "- `console.*`：0 处");
+  writeFileSync(debtPath, optimistic, "utf8");
+  const optRes = JSON.parse(run(process.execPath, [projectChecker, "--json"], { cwd: sandbox }).stdout || "{}");
+  if (!(optRes.fails || []).some((f) => /存量债账本/.test(f))) {
+    fail("账本比现实乐观（数字写少）未判 FAIL——文档在骗人却无人拦截");
+  } else ok();
+
+  // 账本比现实悲观（写多了）→ 也必须 FAIL。
+  // 会让人误以为还欠着债，白花清理成本。
+  const pessimistic = afterRefresh.replace(/- `console\.\*`：\d+ 处/, "- `console.*`：999 处");
+  writeFileSync(debtPath, pessimistic, "utf8");
+  const pessRes = JSON.parse(run(process.execPath, [projectChecker, "--json"], { cwd: sandbox }).stdout || "{}");
+  if (!(pessRes.fails || []).some((f) => /存量债账本/.test(f))) {
+    fail("账本比现实悲观（数字写多）未判 FAIL");
+  } else ok();
+
+  // 两个方向都要判 FAIL，不能只拦一个——
+  // 只拦乐观方向的话，「账本过期」这个状态照样会长期存在并误导人。
+  const optFails = (optRes.fails || []).filter((f) => /存量债账本/.test(f)).length;
+  const pessFails = (pessRes.fails || []).filter((f) => /存量债账本/.test(f)).length;
+  if (!optFails || !pessFails) {
+    fail(`账本校验只覆盖了一个方向（乐观 ${optFails} 条 / 悲观 ${pessFails} 条）`);
+  } else ok();
+
+  // 人工补充的内容必须原样保留（账本不是脚本的私产）。
+  writeFileSync(debtPath, afterRefresh + "\n## 人工备注\n\n这段是人写的，刷新时不能丢。\n", "utf8");
+  run(process.execPath, [projectChecker, "--refresh"], { cwd: sandbox });
+  const keptNote = readText(debtPath);
+  if (!/这段是人写的，刷新时不能丢。/.test(keptNote)) {
+    fail("--refresh 同步账本时把人工补充的内容弄丢了");
+  } else ok();
+
+  // 补区块不能引入连续空行。
+  // 实测踩过：填内容时没吃掉标题后原有的占位空行，
+  // 结果账本里出现 3 个连续空行——纯 diff 噪声，没人看得出问题。
+  const noBlankRun = !/\n\n\n/.test(keptNote);
+  if (!noBlankRun) {
+    fail("--refresh 补区块后产生了连续空行——diff 噪声，且说明补区块逻辑没吃掉原有占位空行");
+  } else ok();
+
+  // 「文末追加区块」这条路径必须单独测。
+  //
+  // 上一条断言在多数情况下测不到这条路径——因为账本里本来就有色值区块，
+  // 不会触发追加。而追加路径的坑恰恰在这里：
+  // split 之后原文末尾的换行会变成一个空元素，
+  // 若不剥干净就 push("")，会多出一个空行。
+  //
+  // 构造方式：用**干净的原图**——只删掉两个区块的正文（连同它们前面的空行），
+  // 不能留下残余空行，否则测到的连续空行是构造出来的，不是 refresh 造成的。
+  const ciOnly = afterRefresh
+    .replace(/\n## 硬编码色值\n[\s\S]*?(?=\n## )/, "")
+    .replace(/\n## 代码熵\n[\s\S]*?(?=\n## )/, "");
+  if (/\n\n\n/.test(ciOnly)) {
+    fail("测试构造有误：裁剪后的账本自带连续空行，测的不是 refresh 的问题");
+  } else ok();
+  writeFileSync(debtPath, ciOnly, "utf8");
+  run(process.execPath, [projectChecker, "--refresh"], { cwd: sandbox });
+  const appended = readText(debtPath);
+  if (/\n\n\n/.test(appended)) {
+    fail(`文末追加区块后产生了连续空行：${JSON.stringify(appended.match(/.{30}\n\n\n.{30}/s))}`);
+  } else ok();
+  if (!/- `console\.\*`：\d+ 处/.test(appended)) {
+    fail("文末追加路径没有补上代码熵区块");
+  } else ok();
+  if (!/\| \*\*合计\*\* \| \*\*\d+\*\* \|/.test(appended)) {
+    fail("文末追加路径没有补上色值表");
+  } else ok();
+
+  // 直接测 updateDebtNumbers 的两个补区块路径。
+  //
+  // 为什么不用 refresh 间接测：
+  //   refresh 只在「现状与账本不匹配」时才走补区块路径，
+  //   而沙箱里账本与代码恰好一致 → 那条路径根本不会被触发。
+  //   变异测试证实了这一点：破坏补区块的逻辑，自检仍然全绿。
+  //
+  // 所以这里直接调函数，构造三种输入：
+  //   a) 区块标题在、内容行缺 → 就地填入（不得另起同名章节）
+  //   b) 整块都没有 → 文末追加
+  //   c) 完整区块 → 只替换数字
+  // 三种都必须：无连续空行、无重复标题、console 数字正确。
+  const libPath = join(kitDir, "skills", "sop-init", "scripts", "lib", "scan-lib.mjs");
+  // ESM 的 import 必须是 file:// URL——Windows 上直接给绝对路径会报
+  // ERR_UNSUPPORTED_ESM_URL_SCHEME。用 pathToFileURL 转一下。
+  const libUrl = pathToFileURL(libPath).href;
+  const probe = `
+    import { updateDebtNumbers } from ${JSON.stringify(libUrl)};
+    const d = { styleColorCount: 108, codeColorCount: 25, totalColorCount: 133, consoleCount: 84, anyCount: 49 };
+    const cases = {
+      fill: "# t\\n\\n## 代码熵\\n\\n\\n## 强制层\\n\\n**x**\\n",
+      append: "# t\\n\\n## 强制层\\n\\n**x**\\n",
+      intact: "# t\\n\\n## 代码熵\\n\\n- \\\`console.*\\\`：5 处\\n- \\\`any\\\`：3 处\\n\\n## 强制层\\n\\n**x**\\n",
+    };
+    const out = {};
+    for (const [k, v] of Object.entries(cases)) out[k] = updateDebtNumbers(v, d);
+    process.stdout.write(JSON.stringify(out));
+  `;
+  const probeFile = join(sandbox, "probe-debt.mjs");
+  writeFileSync(probeFile, probe, "utf8");
+  const probeRun = run(process.execPath, [probeFile], { cwd: sandbox });
+  let probeOut = {};
+  try { probeOut = JSON.parse(probeRun.stdout || "{}"); } catch {}
+  for (const [name, text] of Object.entries(probeOut)) {
+    if (typeof text !== "string") {
+      fail(`updateDebtNumbers 探针未返回 ${name} 的结果`);
+      continue;
+    }
+    if (/\n\n\n/.test(text)) {
+      fail(`updateDebtNumbers(${name}) 产生了连续空行`);
+    }
+    if ((text.match(/^## 代码熵$/gm) || []).length > 1) {
+      fail(`updateDebtNumbers(${name}) 产生了重复的「## 代码熵」标题`);
+    }
+    if (!/- `console\.\*`：84 处/.test(text)) {
+      fail(`updateDebtNumbers(${name}) 没有正确写入 console 数字`);
+    }
+    // 标题在但内容行缺 → 读者以为这块是干净的（漏项比数字错更危险）。
+    // 变异测试证实这条必须有：把「就地填入」整个禁掉后，
+    // 标题仍在、内容消失，而「重复标题」断言抓不到（因为没有重复）。
+    //
+    // 注意：search() 返回的是相对偏移，必须加回基准位置，
+    // 否则切出来的 section 只有两个字符（曾因此让这条断言恒真）。
+    const titleIdx = text.indexOf("## 代码熵");
+    if (titleIdx >= 0) {
+      const rest = text.slice(titleIdx + "## 代码熵".length);
+      const rel = rest.search(/\n## /);
+      const section = rel >= 0 ? rest.slice(0, rel) : rest;
+      if (!/- `console\.\*`/.test(section)) {
+        fail(`updateDebtNumbers(${name}) 的「## 代码熵」标题下没有内容行——读者会以为这块是干净的`);
+      }
+    }
+  }
+  if (Object.keys(probeOut).length === 3) ok(); else fail("updateDebtNumbers 探针未覆盖三种场景");
+  rmSync(probeFile, { force: true });
+
+  // 补区块不能产生重复标题。
+  // 「## 代码熵」出现两次 = 一个空的 + 一个满的，读者会看到两个同名章节。
+  const entropyTitles = (keptNote.match(/^## 代码熵$/gm) || []).length;
+  if (entropyTitles > 1) {
+    fail(`账本里出现了 ${entropyTitles} 个「## 代码熵」标题——补区块时另起了同名章节`);
+  } else ok();
+
+  // 缺区块的场景：标题在但内容行被删 → refresh 必须就地补上，
+  // 而不是另起一个同名章节（那样会得到「空标题 + 满标题」两份）。
+  const gutted = afterRefresh.replace(/-\s*`console\.\*`：[^\n]*\n/, "").replace(/-\s*`any`：[^\n]*\n/, "");
+  writeFileSync(debtPath, gutted, "utf8");
+  run(process.execPath, [projectChecker, "--refresh"], { cwd: sandbox });
+  const refilled = readText(debtPath);
+  if (!/- `console\.\*`：\d+ 处/.test(refilled)) {
+    fail("账本缺内容行时 refresh 没补上——读者会以为这块是干净的（漏项比数字错更危险）");
+  } else ok();
+  if ((refilled.match(/^## 代码熵$/gm) || []).length > 1) {
+    fail("缺内容行时 refresh 另起了同名章节，而不是就地补");
+  } else ok();
+
+  // 同步必须幂等：连跑两次 refresh，账本内容不变。
+  const once = readText(debtPath);
+  run(process.execPath, [projectChecker, "--refresh"], { cwd: sandbox });
+  if (readText(debtPath) !== once) {
+    fail("账本同步不幂等——连跑两次 --refresh 内容会变");
+  } else ok();
+
+  // refresh 之后门禁必须通过（不能出现「刚刷新完就报账本不一致」的自相矛盾）。
+  const afterSync = JSON.parse(run(process.execPath, [projectChecker, "--json"], { cwd: sandbox }).stdout || "{}");
+  if ((afterSync.fails || []).some((f) => /存量债账本/.test(f))) {
+    fail("--refresh 同步账本后仍判账本不一致——自相矛盾");
+  } else ok();
+
+  writeFileSync(debtPath, debtOrig, "utf8");
+  writeFileSync(btnPath, btnOrig, "utf8");
+  // 沙箱源码恢复后，基线与账本需一并回退，否则后续测试会带着脏状态跑。
+  run(process.execPath, [projectChecker, "--refresh"], { cwd: sandbox });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

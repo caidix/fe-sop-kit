@@ -2,6 +2,9 @@
 .workbuddy/
 .codebuddy/
 
+# 依赖（ESLint 等 devDependency，CI 用 npm ci 装）
+node_modules/
+
 # 系统 / 编辑器
 .DS_Store
 Thumbs.db

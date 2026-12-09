@@ -30,7 +30,7 @@
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from "fs";
 import { join, relative, extname } from "path";
 import { spawnSync } from "child_process";
-import { collectColorDebt, makeColorAllowChecker, globToRegExp } from "./lib/scan-lib.mjs";
+import { collectColorDebt, makeColorAllowChecker, globToRegExp, parseDebtNumbers, updateDebtNumbers } from "./lib/scan-lib.mjs";
 
 const KIT_VERSION = "5.0";
 const SCRIPT_VERSION = "5.0";
@@ -460,6 +460,94 @@ if (checks.maxFileLines !== false) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 6.5 debt.mdc 与实际存量的一致性
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// 为什么这道检查必须存在：
+//   debt.mdc 是「给人看的存量账本」，.sop/baseline.json 是「机器判回归用的基线」。
+//   两者是同一份现实的两处投影，必须始终一致。
+//
+//   v5.0 的缺陷：gen-rules 从 scan.json 渲染 debt.mdc（一次性快照），
+//   sop-check --refresh 只更新 baseline.json，从不回头改 debt.mdc。
+//   于是代码改了、基线自动收敛了，账本却永远停在生成那一刻——
+//   air-chat 实测账本写 87 处 console，门禁实测 84 处，差 3 处。
+//
+//   为什么这必须判 FAIL 而不是 WARN：
+//   一个会骗人的账本比没有账本更糟。人和 AI 都会拿它当判断依据
+//   （"还剩 87 处，清理压力不大"）——而它其实已经不准了。
+//   静默腐化的文档，等于把「已修好的」和「没修的」混为一谈。
+//   这与门禁对「新增即回归」用 FAIL 是同一个道理：文档说的和事实不符，
+//   就是不能交付的状态。
+//
+//   判定分两个方向，语义完全不同：
+//     账本 > 实际 → 账本比现实悲观（存量被清了，账本没更新）→ FAIL，
+//                    因为账本会让人误以为还欠着债，白花清理成本。
+//     账本 < 实际 → 账本比现实乐观（新增了债，账本没更新）→ FAIL，
+//                    这正是 v4 的老毛病：账面好看，实际在烂。
+//   两者都要 FAIL，但提示语不同——修复动作都是「跑 --refresh 重新生成账本」。
+//
+//   找不到 debt.mdc 时跳过：不是所有项目都有账本（v4 项目、老项目），
+//   缺文件不等于账本说谎。
+if (checks.debtDocConsistency !== false) {
+  const debtDoc = rulesFiles.find((f) => /(^|\/)debt\.mdc$/.test(f));
+  if (debtDoc) {
+    const docPath = rulePath(debtDoc);
+    const docText = readText(docPath);
+    const docNums = parseDebtNumbers(docText);
+
+    // 只校验「文档里确实写了数字」的项。
+    // 文档没写某个数字（比如项目关了 any 检查）→ 无从校验，跳过。
+    const actual = {
+      styleColorCount: colorDebtNow ? colorDebtNow.style.length : null,
+      codeColorCount: colorDebtNow ? colorDebtNow.code.length : null,
+      totalColorCount: colorDebtNow ? colorDebtNow.total : null,
+      consoleCount: checks.consoleLog !== false ? metrics.consoleCount : null,
+      anyCount: checks.anyType !== false ? metrics.anyCount : null,
+    };
+    const labelOf = {
+      styleColorCount: "样式层色值",
+      codeColorCount: "代码层色值",
+      totalColorCount: "色值合计",
+      consoleCount: "console 残留",
+      anyCount: "any 类型",
+    };
+
+    const stale = [];
+    const missing = [];
+    for (const k of Object.keys(labelOf)) {
+      const docV = docNums[k];
+      const actV = actual[k];
+      if (docV === null || actV === null) continue;   // 文档没写 或 该项未启用
+      if (docV !== actV) stale.push({ k, label: labelOf[k], doc: docV, act: actV });
+      if (actV > 0 && docV === 0) missing.push(labelOf[k]);
+    }
+
+    metrics.debtDocChecked = Object.keys(labelOf).filter(
+      (k) => docNums[k] !== null && actual[k] !== null
+    ).length;
+    metrics.debtDocStale = stale.length;
+
+    if (stale.length) {
+      const detail = stale.map((s) => `${s.label} 账本 ${s.doc} → 实际 ${s.act}`).join("；");
+      const optimistic = stale.some((s) => s.doc < s.act);
+      fail(
+        `[存量债账本] ${debtDoc} 里的数字与实际不符：${detail}。` +
+        (optimistic
+          ? "账本比现实乐观——这正是 v4 的老毛病（账面好看，实际在烂）。"
+          : "账本比现实悲观——会让人误以为还欠着债，白花清理成本。") +
+        " 跑 `node scripts/sop-check.mjs --refresh` 重新生成账本。"
+      );
+    }
+    if (missing.length) {
+      fail(
+        `[存量债账本] ${debtDoc} 未记录实际存在的${missing.join("、")}——账本漏项比数字错更危险（读者会以为这块是干净的）。` +
+        " 跑 `node scripts/sop-check.mjs --refresh` 重新生成账本。"
+      );
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 7. 强制层与 CI
 // ═══════════════════════════════════════════════════════════════════════════
 function findConfig(names, keyword) {
@@ -809,11 +897,57 @@ if (REFRESH) {
     warns.push(...kept);
     metrics.baselineRefreshed = true;
     metrics.baselineRefreshTotal = b.totalColorCount;
+
+    // 同步 debt.mdc 账本。
+    //
+    // 为什么必须在这里同步（而不是只更新 baseline.json）：
+    //   账本与基线是同一份现实的两处投影。基线刷新了而账本没刷新，
+    //   就制造了「文档在骗人」的状态——而这正是第 6.5 节要判 FAIL 的东西。
+    //   于是会出现死循环：refresh 完 → 账本还是旧数 → 下次跑门禁判 FAIL
+    //   → 团队以为是真回归 → 反复 refresh。必须一次到位。
+    //
+    // 为什么用基线值 b 而不是实测值：
+    //   b 就是本次 refresh 确立的基线，账本与它一致才谈得上「同一份现实」。
+    //   （实测值与 b 在 refresh 场景下本就相等，但语义上该以基线为准。）
+    const debtDocFile = rulesFiles.find((f) => /(^|\/)debt\.mdc$/.test(f));
+    let debtDocUpdated = false;
+    if (debtDocFile) {
+      const docPath = rulePath(debtDocFile);
+      try {
+        const before = readText(docPath);
+        const after = updateDebtNumbers(before, {
+          styleColorCount: b.styleColorCount,
+          codeColorCount: b.codeColorCount,
+          totalColorCount: b.totalColorCount,
+          consoleCount: b.consoleCount,
+          anyCount: b.anyCount,
+        });
+        if (after !== before) {
+          writeFileSync(docPath, after, "utf8");
+          debtDocUpdated = true;
+        }
+      } catch (e) {
+        fail(`无法同步存量债账本 ${debtDocFile}：${e.message}`);
+      }
+    }
+    metrics.debtDocUpdated = debtDocUpdated;
+
+    // 账本同步后，第 6.5 节那条「账本与实际不符」的 FAIL 已经不成立了——
+    // 它是在 refresh 之前算的（那时账本确实还是旧的）。
+    // 必须显式移除，否则会出现「刚 refresh 完就报账本不一致」的自相矛盾。
+    const debtDocFailIdx = fails.findIndex((m) => /^\[存量债账本\]/.test(m));
+    if (debtDocFailIdx >= 0) {
+      fails.splice(debtDocFailIdx, 1);
+    }
+
     // 注意：这里绝不能直接 console.log。
     // --json 模式下 stdout 必须是纯 JSON，否则消费方（CI 脚本、hook）
     // 一旦 JSON.parse 就炸。人类可读的信息统一走 metrics / warns。
     if (!JSON_OUT) {
       console.log(`✔ 已刷新存量基线：色值 ${b.totalColorCount}（样式 ${b.styleColorCount} / 代码 ${b.codeColorCount}）· console ${b.consoleCount} · any ${b.anyCount} · 超长文件 ${b.oversizedCount}${cleared ? `，抑制 ${cleared} 条存量告警` : ""}`);
+      if (debtDocUpdated) {
+        console.log(`✔ 已同步存量债账本：${debtDocFile}`);
+      }
     }
   } catch (e) {
     fail(`无法写入基线文件：${e.message}`);

@@ -14,7 +14,7 @@
 | 通用方法论 | 复制进每个项目 | 用户级 `sop-work`，装一次 |
 | 门禁触发 | 靠人记得敲命令 | **Stop hook + CI 双通道** |
 | 存量债 | 只报数字，越积越多 | **基线制**：存量豁免，新增判 FAIL 拦住 |
-| 自检 | 40 条静态断言 | **117 项行为测试**（真跑脚本）+ 静态卫生检查 |
+| 自检 | 40 条静态断言 | **459 项行为测试**（真跑脚本）+ 静态卫生检查 |
 
 设计哲学借鉴 [cursor/plugins · pstack](https://github.com/cursor/plugins/tree/main/harness/pstack)：
 **规则要短到能被引用，经验要编码进结构而不是文字。**
@@ -122,6 +122,61 @@ node scripts/sop-check.mjs --refresh  # 建立/刷新存量基线
   "command": "node \"$CODEBUDDY_PROJECT_DIR\"/.codebuddy/hooks/sop-stop-gate.mjs",
   "timeout": 60 }] }] } }
 ```
+
+---
+
+## 存量账本与基线：同一份现实的两处投影
+
+`.sop/baseline.json` 和 `.codebuddy/rules/debt.mdc` 描述的是**同一件事**：
+当前项目欠多少存量债。一个给机器判回归用，一个给人看。
+
+**两处必须永远一致。** 一个会骗人的账本比没有账本更糟——
+人和 AI 都会拿它当判断依据（"还剩 87 处，清理压力不大"），而它其实已经不准了。
+
+v5.0 早期这里是断的：`gen-rules` 从 `scan.json` 渲染账本（一次性快照），
+`sop-check --refresh` 只更新基线，从不回头改账本。于是代码改了、基线自动收敛了，
+账本却永远停在生成那一刻——air-chat 实测账本写 87 处 console，门禁实测 84 处。
+
+现在：
+
+- **门禁校验账本**：数字对不上判 **FAIL**（两个方向都拦）
+  - 账本比现实乐观（写少了）→ v4 的老毛病，账面好看实际在烂
+  - 账本比现实悲观（写多了）→ 会让人误以为还欠着债，白花清理成本
+  - 账本漏了某个区块（实际有 console，账本没写）→ **漏项比数字错更危险**，读者根本不会知道有这回事
+- **`--refresh` 同步账本**：改数字、补缺失区块，人工补充的内容原样保留
+
+```bash
+node scripts/sop-check.mjs --refresh   # 基线 + 账本一起刷新
+```
+
+---
+
+## kit 自身的 CI
+
+这个 kit 教别人「检查不被自动执行等于没有检查」——
+那它自己的检查也不能只靠人记得手动敲。
+
+真实教训：air-chat 有严格 ESLint，同步 kit 的门禁脚本时抓出了 kit 里 3 处死变量。
+那 3 处问题在 kit 里存在了很久没被发现——因为 kit 自己既没有 lint 配置也没有 CI。
+
+现在 kit 仓库自带 GitHub Actions：
+
+```bash
+npm ci        # 只装 ESLint 等 devDependency，kit 本身零运行时依赖
+npm run lint  # ESLint：只拦真实缺陷，不拦风格洁癖
+npm test      # 459 项行为测试 + 静态卫生检查
+```
+
+三条设计约束：
+
+1. **只拦真实缺陷。** 一旦 ESLint 因为未使用变量、命名、import 顺序报红，
+   开发者第一反应就是加 disable 注释或关掉规则，门禁随即失去意义。
+   规则集只保留 `no-undef` / `no-dupe-keys` / `no-unreachable` 这类确定性高的缺陷。
+2. **`_archive/` 不参与 lint。** 那是 v4 的历史快照，不是活代码，
+   本来就不该被修改，对它跑 lint 只产生无意义告警。
+3. **CI 里的安装器冒烟在 Linux 上跑。** 自检里的 `install.sh` 测试需要 Git Bash，
+   CI 是 Linux，正好补上这个缺口——验证装出来的目录结构对、
+   `_archive` 没泄漏进用户目录、已废弃的 Skill 没残留。
 
 ---
 
@@ -235,7 +290,7 @@ scripts/
 node scripts/kit-self-check.mjs
 ```
 
-**117 项行为测试**——真跑 scan-repo / gen-rules / sop-check / Stop hook / 迁移器，断言输出而非源码文本。
+**459 项行为测试**——真跑 scan-repo / gen-rules / sop-check / Stop hook / 迁移器，断言输出而非源码文本。
 
 > v4.x 的自检全是静态断言（grep 源码），能验证"脚本里写了 `git ls-remote`"，
 > 但验证不了"这个 `git ls-remote` 真的能跑通"。v4.5 修的 `regressionGuards` 数组 bug
@@ -313,7 +368,7 @@ node <临时目录>/skills/sop-init/scripts/migrate-v4-to-v5.mjs
   彻底不可 review（改动只显示 "Binary files differ"），在 grep 里也搜不到任何行
 
 **自检**
-- 从 40 条静态断言 → 117 项行为测试（新增：真跑 `install.sh` 到沙箱 HOME，断言实际磁盘结果）
+- 从 40 条静态断言 → 459 项行为测试（新增：真跑 `install.sh` 到沙箱 HOME，断言实际磁盘结果）
 - 新增 4 类静态卫生检查：NUL 字节、未使用的 import、未使用的顶层变量、未使用的顶层函数
   —— 这四类**不改变运行结果**，行为测试抓不到，只能 grep 源码
 

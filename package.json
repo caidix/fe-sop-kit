@@ -1,0 +1,20 @@
+{
+  "name": "fe-sop-kit",
+  "version": "5.0.0",
+  "private": true,
+  "description": "前端项目 AI 协作规范工具包——给 harness 装约束，而不是给 AI 发指令",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node scripts/kit-self-check.mjs",
+    "lint": "eslint .",
+    "check": "npm run lint && npm test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "eslint": "^9.0.0",
+    "globals": "^15.0.0"
+  }
+}
