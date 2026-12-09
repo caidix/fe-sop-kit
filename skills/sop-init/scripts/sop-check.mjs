@@ -294,7 +294,7 @@ function hasTodoResidue(txt) {
       const before = stripped.slice(Math.max(0, m.index - 24), m.index);
       if (NEGATION_RE.test(before)) continue;
       const after = stripped.slice(m.index + m[0].length, m.index + m[0].length + 14);
-      if (/^\s*[\/／|、]\s*(?:TODO|TBD|FIXME|XXX|待定|待补充)/.test(after)) continue;
+      if (/^\s*[/／|、]\s*(?:TODO|TBD|FIXME|XXX|待定|待补充)/.test(after)) continue;
       return line.trim().slice(0, 80);
     }
   }
@@ -333,7 +333,6 @@ if (!budgetsOff) {
   // 这正是 v4.x 的教训：air-chat 的 rules 曾达 49K，
   // 其中绝大部分是「按需查阅」的内容，被当成"超预算"报出来，最后被显式接受——
   // 接受了的告警就等于没有告警。
-  let rulesTotal = 0;      // 仅常驻
   let residentChars = 0;
   let onDemandChars = 0;
   let maxRule = { file: "", chars: 0 };
@@ -394,7 +393,6 @@ if (checks.hardcodedColor !== false) {
     legacy: projectCfg.colorAllowPatterns || [],
   });
   const debt = collectColorDebt(codePaths, stylePaths, (r, v) => isIgnored(r) || allowChecker(r, v), readText);
-  const limit = Number.isFinite(projectCfg.maxWarningsPerCheck) ? projectCfg.maxWarningsPerCheck : 5;
   colorDebtNow = debt;
 
   // 色值告警是否抑制，取决于与基线的关系：
