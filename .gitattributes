@@ -1,0 +1,24 @@
+# 行尾统一：文本一律以 LF 存储，且一律以 LF 检出。
+#
+# 为什么不用 core.autocrlf：那只是本机配置，不随仓库走，
+# 换一台机器 clone 出来的行尾就变了。规则必须写进仓库。
+#
+# 为什么强制 LF 检出（eol=lf）而不是只规范入库：
+# install.sh 会把本仓库的 skills/ 与 templates/ 直接复制进
+# ~/.workbuddy/skills/。若在 Windows 上检出为 CRLF，
+# 复制过去的 .sh / .mjs 就带着 CRLF，在 Linux/macOS/WSL 下
+# 执行会报 "bad interpreter: /usr/bin/env^M"，
+# 且生成的 .codebuddy/rules/*.mdc 也会带上 CRLF。
+* text=auto eol=lf
+
+# shell 脚本显式声明：CRLF 会直接让解释器拒绝执行。
+*.sh text eol=lf
+
+# Windows 批处理必须保持 CRLF：
+# cmd.exe 在 LF-only 的 .bat 上，label/goto 会报
+# "系统找不到指定的批处理标签"，括号块也会解析异常。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制资源不做任何换行转换。
+*.png binary
