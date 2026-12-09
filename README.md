@@ -40,6 +40,15 @@
 
 **分层是减负的前提。** 把项目规矩写进通用方法，或把通用方法复制进每个项目，两边都会翻倍。
 
+<details>
+<summary>图示（三层如何协作）</summary>
+
+![三层结构与协作流程](assets/functional-flow.png)
+
+*矢量源文件：[assets/functional-flow.svg](assets/functional-flow.svg)*
+
+</details>
+
 ---
 
 ## 安装
@@ -277,8 +286,17 @@ node <临时目录>/skills/sop-init/scripts/migrate-v4-to-v5.mjs
 - 修依赖前缀匹配（查 `react` 命中 `react-router`）
 - 修 TODO 否定语境词表缺「有无/不应」
 
+**清理与安装加固**
+- 真正删除 `skills/ui-skill-router/` 源码目录——CHANGELOG 声称已移除，实际源码仍在仓库里
+- `install.sh` 不再硬编码版本号，改为从 `SOP-VERSION` 派生（此前对外仍宣称 "v4.5"）
+- `install.sh` 安装时**主动清理**已移除 Skill 的用户级残留（旧 `ui-skill-router` 会被留在 `~/.workbuddy/skills/` 被 AI 读到）
+- `install.sh` 安装时排除 `_archive`（v4 历史归档不进用户级目录，避免废弃模板干扰 AI）
+- `install.sh` 交互面板的 Skill 列表改为从 `SELF_SKILLS` 自动生成（此前手抄一份，只列 2 个且都是废弃的）
+- `install.sh` 增加 HOME 守卫：目标路径非绝对路径时明确报错，不再在当前目录造畸形目录树
+- 重画架构图为 v5.0 三层结构（此前是 v4 图，含已废弃的 `ui-skill-router` 与 L0-L3 判级）
+
 **自检**
-- 从 40 条静态断言 → 96 项行为测试
+- 从 40 条静态断言 → 117 项行为测试（新增：真跑 `install.sh` 到沙箱 HOME，断言实际磁盘结果）
 
 ### v4.5 及更早
 

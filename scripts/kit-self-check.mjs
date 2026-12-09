@@ -115,7 +115,7 @@ const versionSources = [
   { file: "skills/sop-init/SKILL.md", re: /SOP-VERSION:\s*([\d.]+)/ },
   { file: "skills/sop-work/SKILL.md", re: /SOP-VERSION:\s*([\d.]+)/ },
   { file: "skills/sop-verify/SKILL.md", re: /SOP-VERSION:\s*([\d.]+)/ },
-  { file: "scripts/install.sh", re: /^#\s*fe-sop-kit 互动式安装脚本\s+v([\d.]+)/m, label: "install.sh 文件头" },
+  { file: "skills/sop-init-frontend/SKILL.md", re: /SOP-VERSION:\s*([\d.]+)/ },
 ];
 for (const v of versionSources) {
   const t = readText(join(kitDir, v.file));
@@ -126,13 +126,149 @@ for (const v of versionSources) {
   else ok();
 }
 
+// install.sh 不再硬编码版本号（v4.5 写死 "v4.5"，仓库升到 v5.0 后仍对外宣称 v4.5）。
+// 改为运行时从 SOP-VERSION 派生——所以这里断言的是「没有硬编码」，而不是「硬编码且正确」。
+{
+  const sh = readText(join(kitDir, "scripts/install.sh")) || "";
+  // 文件头若仍声明版本，必须与 KIT_VERSION 一致（防止有人加回硬编码却忘了同步）
+  const hardcoded = sh.match(/^#\s*fe-sop-kit 互动式安装脚本\s+v([\d.]+)/m);
+  if (hardcoded) {
+    if (hardcoded[1] !== KIT_VERSION) fail(`install.sh 文件头硬编码版本 ${hardcoded[1]}，应为 ${KIT_VERSION}`);
+    else ok();
+  } else ok(); // 期望状态：不硬编码
+
+  // 必须真的从 SOP-VERSION 派生，而不是删掉版本显示
+  if (!/SOP-VERSION:\s*\[0-9\.\]\+/.test(sh)) fail("install.sh 未从 SOP-VERSION 派生版本号");
+  else ok();
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
-// 3. 安装脚本装齐所有 Skill
+// 3. 行为测试：真跑 install.sh 到沙箱 HOME，断言实际磁盘结果
+//    （v4.5 时期这里只是 grep 源码里的 "sop-work" 字样——写了字样不等于装得上）
 // ═══════════════════════════════════════════════════════════════════════════
 const installSh = readText(join(kitDir, "scripts/install.sh")) || "";
-for (const s of ["sop-work", "sop-init", "sop-verify"]) {
-  if (!installSh.includes(`"${s}"`)) fail(`install.sh 未安装 ${s}`);
+const skillDirs = readdirSync(join(kitDir, "skills")).filter((d) =>
+  statSync(join(kitDir, "skills", d)).isDirectory()
+);
+
+// 3.1 skills/ 下的每个目录都必须在 install.sh 的 SELF_SKILLS 列表里。
+//     反向也成立：列表里不能有 skills/ 下不存在的目录（否则是幽灵条目）。
+{
+  const listMatch = installSh.match(/SELF_SKILLS=\(([\s\S]*?)\)/);
+  if (!listMatch) {
+    fail("install.sh 缺少 SELF_SKILLS 列表");
+  } else {
+    const listed = [...listMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    for (const d of skillDirs) {
+      if (!listed.includes(d)) fail(`skills/${d} 未被 install.sh 收录——装不上`);
+      else ok();
+    }
+    for (const l of listed) {
+      if (!skillDirs.includes(l)) fail(`install.sh 收录了不存在的 Skill：${l}`);
+      else ok();
+    }
+  }
+}
+
+// 3.2 真跑一遍安装
+const installSandbox = join(tmpdir(), `sop-kit-install-test-${process.pid}`);
+{
+  rmSync(installSandbox, { recursive: true, force: true });
+  mkdirSync(join(installSandbox, ".workbuddy", "skills"), { recursive: true });
+
+  // 预置两个「应该被清掉」的残留：
+  //   - ui-skill-router：已从 kit 移除，升级后仍留在用户级目录里 → AI 会读到废弃模板
+  //   - sop-work/OLD-LEFTOVER.md：版本碎片（cp -R 是合并复制，不删就会残留）
+  mkdirSync(join(installSandbox, ".workbuddy", "skills", "ui-skill-router"), { recursive: true });
+  writeFileSync(join(installSandbox, ".workbuddy", "skills", "ui-skill-router", "SKILL.md"),
+    "已废弃的调度器\n", "utf8");
+  mkdirSync(join(installSandbox, ".workbuddy", "skills", "sop-work"), { recursive: true });
+  writeFileSync(join(installSandbox, ".workbuddy", "skills", "sop-work", "OLD-LEFTOVER.md"),
+    "旧版残留\n", "utf8");
+
+  const sh = process.platform === "win32" ? "bash" : "bash";
+  const res = run(sh, [join(kitDir, "scripts/install.sh"), "workbuddy"], {
+    cwd: kitDir,
+    env: { ...process.env, HOME: installSandbox, USERPROFILE: installSandbox },
+    input: "4\n", // 选「跳过官方 Skill」，避免打印外部安装命令
+  });
+  const out = (res.stdout || "") + (res.stderr || "");
+
+  if (res.status !== 0) fail(`install.sh 在沙箱执行失败（退出码 ${res.status}）：${out.slice(0, 300)}`);
   else ok();
+
+  const installedRoot = join(installSandbox, ".workbuddy", "skills");
+
+  // 每个自有 Skill 都要真的装上
+  for (const d of skillDirs) {
+    if (existsSync(join(installedRoot, d, "SKILL.md"))) ok();
+    else fail(`install.sh 执行后 ~/.workbuddy/skills/${d}/SKILL.md 不存在——装不上`);
+  }
+
+  // 已移除的 Skill 必须被主动清理，而不是留在那儿等 AI 去读
+  if (existsSync(join(installedRoot, "ui-skill-router"))) {
+    fail("ui-skill-router 残留未被清理——AI 扫描用户级 Skill 时会读到已废弃的调度器");
+  } else ok();
+
+  // 版本碎片必须清掉
+  if (existsSync(join(installedRoot, "sop-work", "OLD-LEFTOVER.md"))) {
+    fail("sop-work 里的旧版残留文件未被清理——cp -R 是合并复制，残留的废弃模板比没升级更危险");
+  } else ok();
+
+  // v4 历史归档不该装进用户级目录（归档里的 v4 模板含已废弃内容）
+  if (existsSync(join(installedRoot, "sop-init-frontend", "_archive"))) {
+    fail("_archive 被装进了用户级目录——v4 历史归档（含废弃模板）会干扰 AI");
+  } else ok();
+
+  // 对外显示的版本必须是真的（v4.5 曾印 "v4.5" 而仓库已是 v5.0）
+  if (!out.includes(`fe-sop-kit v${KIT_VERSION}`)) {
+    fail(`install.sh 输出未显示正确版本 v${KIT_VERSION}：${out.slice(0, 200)}`);
+  } else ok();
+
+  // 溯源信息要真的写进安装产物
+  for (const s of ["sop-init", "sop-init-frontend"]) {
+    const ks = readJSON(join(installedRoot, s, "kit-source.json"));
+    if (!ks.version) fail(`${s} 缺少 kit-source.json 版本信息`);
+    else if (ks.version !== KIT_VERSION) fail(`${s} kit-source.json 版本为 ${ks.version}，应为 ${KIT_VERSION}`);
+    else ok();
+  }
+
+  rmSync(installSandbox, { recursive: true, force: true });
+}
+
+// 3.3 畸形 HOME 必须被拒绝。
+//     实测事故：HOME 若是盘符形态（含被吃掉反斜杠的 C:\Users\xxx → C:/Users/xxx），
+//     mkdir -p "$HOME/..." 会在**当前目录**造出畸形目录树——本仓库就曾留下过
+//     C:Usersdianshang/ 这种垃圾。守卫必须让它明确报错退出。
+//     注意：MSYS 只在**进程启动时**转换 env 里的盘符路径，所以从 Node 传 env
+//     会先被转成 /c/... 而绕过守卫。真实用户从终端跑 bash 时 HOME 是原样的，
+//     因此这里必须用 bash 包一层来设置 HOME，才能复现真实路径。
+{
+  const junkSandbox = join(tmpdir(), `sop-kit-badhome-${process.pid}`);
+  rmSync(junkSandbox, { recursive: true, force: true });
+  mkdirSync(junkSandbox, { recursive: true });
+  // 盘符形态 HOME：这正是产出 C:Usersdianshang/ 垃圾的那一类
+  const badHome = "C:Usersdianshang";
+  const shPath = join(kitDir, "scripts/install.sh").replace(/\\/g, "/");
+  const res = run("bash", ["-c", `HOME='${badHome}' bash '${shPath}' workbuddy <<< 4`], {
+    cwd: junkSandbox,
+  });
+  const out = (res.stdout || "") + (res.stderr || "");
+
+  if (res.status === 0) {
+    fail(`install.sh 接受了畸形 HOME（${badHome}）并继续执行——会在当前目录造出垃圾目录树`);
+  } else ok();
+
+  if (!/HOME/.test(out)) fail("畸形 HOME 的报错信息未提及 HOME，用户不知道该改什么");
+  else ok();
+
+  // 当前目录不能被污染
+  const junk = readdirSync(junkSandbox).filter((n) => /^[A-Za-z]:/.test(n) || n.includes("Users") || n.startsWith(badHome));
+  if (junk.length) {
+    fail(`畸形 HOME 在当前目录留下了垃圾：${junk.join("、")}`);
+  } else ok();
+
+  rmSync(junkSandbox, { recursive: true, force: true });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

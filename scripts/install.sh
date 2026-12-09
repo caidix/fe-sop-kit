@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# fe-sop-kit 互动式安装脚本  v5.0
+# fe-sop-kit 互动式安装脚本
+#
+# 版本不在这里硬编码——运行时从 skills/*/SKILL.md 的 SOP-VERSION 派生。
+# v4.5 时期这里写死 "v4.5"，仓库升到 v5.0 后安装脚本仍对外宣称 v4.5。
 #
 # 自有 Skill（本仓库维护，始终安装）：
 #   - sop-work        — 通用工作方法（原则 + 剧本），用户级装一次，所有项目共用
@@ -36,13 +39,68 @@ fi
 
 KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# 自有 Skill（v3.2：vue-best-practices 和 react-best-practices 均已废弃，由官方 Skill 替代）
+# ── HOME 守卫：目标路径必须是真绝对路径 ──
+# 实测机制：Git Bash 会把 HOME="C:\Users\xxx" 里的反斜杠吃掉，变成 "C:/Users/xxx"。
+# 这在 POSIX 语义下**不是绝对路径**（不以 / 开头），于是 mkdir -p "$HOME/..." 会在
+# **当前目录**造出 "C:/Users/xxx" 这样的畸形目录树——本仓库就曾留下过
+# C:Usersdianshang/ 这种垃圾。
+# 判据不选 HOME 的字面形态（各层环境转换规则不一，靠猜），而是直接验证
+# 「拼出来的目标路径是不是绝对路径」——这才是会不会造垃圾的真正原因。
+if [ -z "${HOME:-}" ]; then
+  echo "❌ 未检测到 HOME 环境变量，无法确定安装目录。" >&2
+  exit 1
+fi
+case "$HOME/.workbuddy" in
+  /*) : ;;                       # /home/xxx、/c/Users/xxx —— 正常
+  *)
+    echo "❌ HOME 不是有效路径：$HOME" >&2
+    echo "   Git Bash 里 HOME 应形如 /c/Users/<用户名>。" >&2
+    echo "   当前形态会让安装目录被创建到「当前目录」下，产生畸形目录树。" >&2
+    echo "   可先执行：export HOME=\"/c/Users/<用户名>\"" >&2
+    exit 1
+    ;;
+esac
+
+# ── 版本单一真源：从 skills/*/SKILL.md 的 SOP-VERSION 派生 ──
+# 之前这里硬编码 "v4.5"，仓库升到 v5.0 后安装脚本仍对外宣称 v4.5。
+# 改为派生后，对外显示的版本永远跟得上。
+read_kit_version() {
+  local v
+  v="$(grep -rhoE 'SOP-VERSION: [0-9.]+' "$KIT_DIR"/skills/*/SKILL.md 2>/dev/null | head -1 | awk '{print $2}')"
+  [ -z "$v" ] && v="unknown"
+  printf '%s' "$v"
+}
+KIT_VERSION="$(read_kit_version)"
+
+# 自有 Skill（本仓库维护，始终安装）。
+# 注释里写明各自职责——安装提示从 SELF_SKILLS 自动生成，
+# 不要再在别处手抄一份列表（v4.5 的 UI 面板就漏写了 sop-work / sop-init / sop-verify）。
 SELF_SKILLS=(
   "sop-work"
   "sop-init"
   "sop-verify"
   "sop-init-frontend"
 )
+
+# 已从 kit 移除的 Skill：安装时从用户级目录**主动删除**。
+# 不删的后果：升级后 ~/.workbuddy/skills/ui-skill-router/ 仍在，
+# AI 扫描用户级 Skill 时会读到已废弃的模板——比「没升级」更危险。
+# 注意：只列 kit 自有的名字。react-best-practices / vue-best-practices 虽已废弃，
+# 但官方生态用的是**同名** Skill（npx skills add），自动删会误伤，只能提示手动清理。
+REMOVED_SKILLS=(
+  "ui-skill-router"
+)
+
+# 每个自有 Skill 的一句话说明（bash 3.2 无关联数组，用 case 实现）
+skill_desc() {
+  case "$1" in
+    sop-work)          echo "通用工作方法（原则 + 剧本），用户级装一次，所有项目共用" ;;
+    sop-init)          echo "项目 SOP 初始化（扫描真实代码 → 生成原生 .mdc 规则）" ;;
+    sop-verify)        echo "生成项目验证技能（启动/体检/驱动/证据/清理）" ;;
+    sop-init-frontend) echo "v4.x 兼容入口（已废弃，自动转发到 sop-init）" ;;
+    *)                 echo "" ;;
+  esac
+}
 
 # 推荐外部 Skill 安装命令
 REACT_SKILL_CMD="npx skills add vercel-labs/agent-skills"
@@ -54,16 +112,14 @@ VUE_SKILL_CMD="npx skills add vuejs-ai/skills"
 # 版本检测只能退化成比版本号——那会漏掉「版本号未变但模板已改」的情况。
 write_kit_source() {
   local skill_dir="$1"
-  local version commit repo
-  version="$(grep -rhoE 'SOP-VERSION: [0-9.]+' "$KIT_DIR"/skills/*/SKILL.md 2>/dev/null | head -1 | awk '{print $2}')"
+  local commit repo
   commit="$(git -C "$KIT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
   repo="$(git -C "$KIT_DIR" config --get remote.origin.url 2>/dev/null || echo unknown)"
-  [ -z "$version" ] && version="unknown"
   [ -z "$commit" ] && commit="unknown"
   [ -z "$repo" ] && repo="unknown"
   cat > "$skill_dir/kit-source.json" <<EOF
 {
-  "version": "$version",
+  "version": "$KIT_VERSION",
   "commit": "$commit",
   "repo": "$repo",
   "installedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -83,6 +139,17 @@ install_to() {
 
   mkdir -p "$skills_dir"
 
+  # 清理已从 kit 移除的 Skill 残留。
+  # 为什么必须主动删：升级只覆盖 kit 仍在维护的 Skill，已移除的会留在
+  # ~/.workbuddy/skills/ 里被 AI 读到——「残留旧模板」比「没升级」更危险。
+  for skill in "${REMOVED_SKILLS[@]}"; do
+    local removed_dst="$skills_dir/$skill"
+    if [[ -d "$removed_dst" ]]; then
+      rm -rf "$removed_dst"
+      echo "  ✗ $skill（已移除，清理残留）"
+    fi
+  done
+
   for skill in "${SELF_SKILLS[@]}"; do
     local src="$KIT_DIR/skills/$skill"
     if [[ ! -d "$src" ]]; then
@@ -95,6 +162,13 @@ install_to() {
     local dst="$skills_dir/$skill"
     rm -rf "$dst"
     cp -Rf "$src" "$dst"
+    # _archive 是 v4 的历史归档（275K），只用于 kit 仓库内回退，不装进用户级目录：
+    # 归档里的 v4 模板（含已废弃的 ui-skill-router 说明）一旦进了 ~/.workbuddy/skills/，
+    # AI 扫描用户级 Skill 时就会读到——正是「归档是为了不干扰 AI」要防的事。
+    if [[ -d "$dst/_archive" ]]; then
+      rm -rf "$dst/_archive"
+      echo "    ↳ 已排除 _archive（v4 历史归档，不装入用户级）"
+    fi
     echo "  ✓ $skill"
   done
 
@@ -116,12 +190,15 @@ install_to() {
 interactive_choose() {
   echo ""
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  echo "  fe-sop-kit v4.5 — Skill 安装"
+  echo "  fe-sop-kit v${KIT_VERSION} — Skill 安装"
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
   echo ""
   echo "  自有 Skill（始终安装）："
-  echo "    • sop-init-frontend — 项目 SOP 初始化"
-  echo "    • ui-skill-router   — Skill 调度器"
+  # 从 SELF_SKILLS 自动生成，避免手抄一份列表后与实际安装内容脱节
+  local skill
+  for skill in "${SELF_SKILLS[@]}"; do
+    echo "    • $skill — $(skill_desc "$skill")"
+  done
   echo ""
   echo "  你主要开发哪些框架？"
   echo "    [1] React 项目为主（安装 Vercel 官方 Skill）"
@@ -270,12 +347,13 @@ print_skill_suggestions
 
 # 清理旧版 Skill
 echo ""
-echo "  🧹 如之前安装了本仓库的旧版 Skill，建议清理："
+echo "  🧹 如之前安装过本仓库 v3.x 的旧版 Skill，需手动清理："
+echo "     （它们与官方 Skill 同名，脚本不能替你删——删错会连官方的一起没了）"
 if [[ -d "$HOME/.workbuddy/skills/react-best-practices" ]]; then
-  echo "    rm -rf ~/.workbuddy/skills/react-best-practices  # v3.0 起废弃"
+  echo "    rm -rf ~/.workbuddy/skills/react-best-practices  # v3.0 废弃 → 改用 vercel-labs/agent-skills"
 fi
 if [[ -d "$HOME/.workbuddy/skills/vue-best-practices" ]]; then
-  echo "    rm -rf ~/.workbuddy/skills/vue-best-practices    # v3.2 起废弃"
+  echo "    rm -rf ~/.workbuddy/skills/vue-best-practices    # v3.2 废弃 → 改用 vuejs-ai/skills"
 fi
 
 echo ""
