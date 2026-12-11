@@ -30,7 +30,7 @@
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from "fs";
 import { join, relative, extname } from "path";
 import { spawnSync } from "child_process";
-import { collectColorDebt, makeColorAllowChecker, globToRegExp, parseDebtNumbers, updateDebtNumbers } from "./lib/scan-lib.mjs";
+import { collectColorDebt, makeColorAllowChecker, globToRegExp, parseDebtNumbers, updateDebtNumbers, CI_CANDIDATES, expandCiFiles, detectGateInvocation } from "./lib/scan-lib.mjs";
 
 const KIT_VERSION = "5.1";
 const SCRIPT_VERSION = "5.1";
@@ -580,30 +580,42 @@ if (!hasAnyEnforcement && checks.requireEnforcement !== false) {
 }
 
 // CI 接入
-const ciFiles = [
-  [".github/workflows", "GitHub Actions"], [".gitlab-ci.yml", "GitLab CI"],
-  ["Jenkinsfile", "Jenkins"], ["azure-pipelines.yml", "Azure Pipelines"],
-  [".circleci/config.yml", "CircleCI"], [".saga.drone.yml", "Drone"], [".drone.yml", "Drone"],
-  ["bitbucket-pipelines.yml", "Bitbucket"],
-].filter(([p]) => existsSync(join(cwd, p))).map(([p]) => p);
+//
+// 判定口径与 scan-repo 共用 scan-lib 的同一套函数——两处各写一套必然分叉，
+// 而分叉的代价是：账本说「已接入」、门禁说「没接入」，用户不知道该信谁。
+//
+// 旧实现有两个方向相反的错：
+//   · 假阴性：.github/workflows 是**目录**，被当文件读，readFileSync 抛 EISDIR
+//     被 catch 成空串 → workflow 真的跑了门禁，也判为未接入。
+//   · 假阳性：package.json 里有 sop* 脚本就算「已接入」，告警被抑制
+//     → CI 从不跑门禁，检查看起来接入了、实际没跑。
+//     这正是本 kit 反复警告的那类问题，不能自己犯。
+const ciFiles = expandCiFiles(CI_CANDIDATES, {
+  exists: (p) => existsSync(join(cwd, p)),
+  listDir: (p) => readdirSync(join(cwd, p)),
+}).map((f) => ({ ...f, text: readText(join(cwd, f.path)) }));
 
-let ciHasCheck = false;
-for (const cf of ciFiles) {
-  const t = readText(join(cwd, cf));
-  if (/sop-check|sop:check/.test(t)) ciHasCheck = true;
-}
-// package.json script 也算一种接入
 const pkg = readJSON(join(cwd, "package.json"));
 const pkgScripts = (pkg && pkg.scripts) || {};
-const hasPkgScript = Object.keys(pkgScripts).some((k) => /sop/.test(k));
-metrics.ciFiles = ciFiles;
-metrics.ciHasSopCheck = ciHasCheck;
-metrics.hasPkgSopScript = hasPkgScript;
+const ciInfo = detectGateInvocation(ciFiles, pkgScripts);
+
+metrics.ciFiles = ciFiles.map((f) => f.path);
+metrics.ciDetected = [...new Set(ciFiles.map((f) => f.name))];
+metrics.ciHasSopCheck = ciInfo.invoked;
+metrics.ciInvokeVia = ciInfo.via;
+metrics.ciInvokeHow = ciInfo.how;
+metrics.hasPkgSopScript = ciInfo.gateScriptKeys.length > 0;
+metrics.pkgGateScripts = ciInfo.gateScriptKeys;
+
+// 「提供了命令」不参与判定：它只是让人能手动跑，不等于有人自动跑。
+const providedButUncalled = ciInfo.gateScriptKeys.length
+  ? `package.json 里有 ${ciInfo.gateScriptKeys.map((k) => `"${k}"`).join("、")} 脚本，但 CI 从未调用它——定义了命令 ≠ 有人执行。`
+  : "";
 
 if (ciFiles.length === 0) {
-  capabilityIssue("[CI] 未检测到任何 CI 配置——门禁不会被自动执行，检查只在你手动跑时才有意义。");
-} else if (!ciHasCheck && !hasPkgScript) {
-  capabilityIssue(`[CI] 检测到 ${ciFiles.length} 个 CI 配置，但都没有接入 sop-check——存量债会无声上涨。`);
+  capabilityIssue(`[CI] 未检测到任何 CI 配置——门禁不会被自动执行，检查只在你手动跑时才有意义。${providedButUncalled}`);
+} else if (!ciInfo.invoked) {
+  capabilityIssue(`[CI] 检测到 ${ciFiles.length} 个 CI 配置（${metrics.ciDetected.join("、")}），但都没有调用门禁——存量债会无声上涨。${providedButUncalled}`);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

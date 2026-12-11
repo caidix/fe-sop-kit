@@ -367,11 +367,21 @@ if (scan.ci.detected.length) {
   debtLines.push("");
   debtLines.push(`- 已检测到：${scan.ci.detected.join("、")}`);
   debtLines.push(`- 已接入 sop-check：**${scan.ci.hasSopCheck ? "是" : "否"}**`);
+  // 账本必须写清「凭什么判定已接入」，否则读者只能相信一个布尔值。
+  if (scan.ci.hasSopCheck && scan.ci.via) {
+    debtLines.push(`  - 调用位置：\`${scan.ci.via}\`（${scan.ci.how}）`);
+  }
+  if (!scan.ci.hasSopCheck && (scan.ci.gateScripts || []).length) {
+    debtLines.push(`  - package.json 里有 ${scan.ci.gateScripts.map((k) => `\`${k}\``).join("、")} 脚本，但 CI 从未调用它——定义了命令 ≠ 有人执行`);
+  }
   debtLines.push("");
 } else {
   debtLines.push("## CI");
   debtLines.push("");
   debtLines.push("- **未检测到任何 CI 配置。** 检查不会被自动执行。");
+  if ((scan.ci.gateScripts || []).length) {
+    debtLines.push(`  - package.json 里有 ${scan.ci.gateScripts.map((k) => `\`${k}\``).join("、")} 脚本，但没有任何 CI 会调用它`);
+  }
   debtLines.push("");
 }
 

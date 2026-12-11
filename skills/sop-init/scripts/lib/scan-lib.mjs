@@ -425,3 +425,103 @@ export function updateDebtNumbers(text, d) {
 
   return out.join("\n");
 }
+
+// ── CI 接入判定 ─────────────────────────────────────────────────────────────
+// 为什么放在这里：scan-repo 产出的事实会渲染进 debt.mdc（「已接入 sop-check：是」），
+// sop-check 的告警也基于同一判断。两处各写一套 = 迟早分叉，
+// 而分叉的代价是：账本说「已接入」、门禁说「没接入」，用户不知道该信谁。
+//
+// 本模块保持纯函数：文件系统由调用方注入（exists / listDir），
+// 这样判定逻辑可以脱离磁盘直接测。
+
+export const CI_CANDIDATES = [
+  [".github/workflows", "GitHub Actions"], [".gitlab-ci.yml", "GitLab CI"],
+  ["Jenkinsfile", "Jenkins"], ["azure-pipelines.yml", "Azure Pipelines"],
+  [".circleci/config.yml", "CircleCI"], [".saga.drone.yml", "Drone"], [".drone.yml", "Drone"],
+  ["bitbucket-pipelines.yml", "Bitbucket"],
+];
+
+const WORKFLOW_FILE_RE = /\.(ya?ml)$/i;
+const GATE_RE = /sop-check|sop:check/;
+const SCRIPT_REF_RE = /\b(?:npm\s+run(?:-script)?|pnpm\s+(?:run\s+)?|yarn(?:\s+run)?|bun\s+run)\s+([A-Za-z0-9:._-]+)/g;
+
+/**
+ * 把候选路径展开成**真实配置文件**。
+ *
+ * 为什么必须展开：`.github/workflows` 是目录。旧实现拿它当文件读，
+ * readFileSync 抛 EISDIR 被 catch 成空串 → 就算 workflow 真的跑了门禁也判为未接入。
+ * 这是一个静默的假阴性：用户明明接好了，门禁却一直说没接。
+ *
+ * @param {Array<[string,string]>} candidates
+ * @param {{exists:(p:string)=>boolean, listDir?:(p:string)=>string[]}} io
+ * @returns {{path:string, name:string}[]}
+ */
+export function expandCiFiles(candidates, { exists, listDir }) {
+  const out = [];
+  for (const [p, name] of candidates || []) {
+    if (!exists(p)) continue;
+    let entries = null;
+    if (listDir) {
+      try { entries = listDir(p); } catch { entries = null; } // 不是目录 → 当文件处理
+    }
+    if (!entries) { out.push({ path: p, name }); continue; }
+    for (const e of [...entries].sort()) {
+      if (!WORKFLOW_FILE_RE.test(e)) continue;
+      out.push({ path: `${p}/${e}`, name });
+    }
+  }
+  return out;
+}
+
+/**
+ * 去掉整行注释（YAML 的 #、Jenkinsfile 的 //）。
+ *
+ * 为什么必须去掉：被注释掉的那一行恰恰是「看起来接入了、实际没跑」的典型形态
+ * （`# - run: npm run sop:check`）。只做整行判定；行内尾随注释不动——
+ * 误判为未接入的代价（多一条提示）低于误判为已接入的代价（漏检）。
+ */
+export function stripCommentLines(text) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .filter((l) => {
+      const t = l.trim();
+      return !(t.startsWith("#") || t.startsWith("//"));
+    })
+    .join("\n");
+}
+
+/**
+ * 判断 CI 配置里是否**真的调用了**门禁。
+ *
+ * 「提供了命令」和「有人执行命令」是两件事：
+ *   · package.json 里有 sop:check 脚本 → 只是提供了命令
+ *   · 某个 CI 配置文件里真的调用了它    → 才算接入
+ * 旧实现把前者当成后者的证据：CI 从不跑门禁，告警却被抑制。
+ *
+ * 两级判定：
+ *   1. 配置文本里直接出现 sop-check / sop:check
+ *   2. 配置里 `npm run X`，而 package.json 的 X 脚本值里含门禁命令（间接调用）
+ *
+ * @param {{path:string, text:string}[]} ciFiles 已展开成真实文件的 CI 配置
+ * @param {Record<string,string>} pkgScripts package.json 的 scripts
+ */
+export function detectGateInvocation(ciFiles, pkgScripts = {}) {
+  const gateScriptKeys = Object.entries(pkgScripts || {})
+    .filter(([k, v]) => /^sop[-:]?check$/i.test(k) || (typeof v === "string" && GATE_RE.test(v)))
+    .map(([k]) => k);
+
+  for (const f of ciFiles || []) {
+    const text = stripCommentLines(f.text || "");
+    if (GATE_RE.test(text)) {
+      return { invoked: true, via: f.path, how: "直接调用门禁命令", gateScriptKeys };
+    }
+    SCRIPT_REF_RE.lastIndex = 0;
+    let m;
+    while ((m = SCRIPT_REF_RE.exec(text))) {
+      if (gateScriptKeys.includes(m[1])) {
+        return { invoked: true, via: f.path, how: `经 package.json 的 "${m[1]}" 脚本间接调用`, gateScriptKeys };
+      }
+    }
+  }
+  return { invoked: false, via: null, how: null, gateScriptKeys };
+}

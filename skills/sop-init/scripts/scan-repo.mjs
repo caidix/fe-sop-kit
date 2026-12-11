@@ -17,6 +17,9 @@ import {
   repeatColorRanking,
   globToRegExp,
   makeColorAllowChecker,
+  CI_CANDIDATES,
+  expandCiFiles,
+  detectGateInvocation,
 } from "./lib/scan-lib.mjs";
 
 const cwd = process.cwd();
@@ -341,20 +344,22 @@ facts.commands = {
 };
 
 // ── 11. CI ──────────────────────────────────────────────────────────────────
-const ciCandidates = [
-  [".github/workflows", "GitHub Actions"], [".gitlab-ci.yml", "GitLab CI"],
-  ["Jenkinsfile", "Jenkins"], ["azure-pipelines.yml", "Azure Pipelines"],
-  [".circleci/config.yml", "CircleCI"], ["bitbucket-pipelines.yml", "Bitbucket"],
-  [".saga.drone.yml", "Drone"], [".drone.yml", "Drone"],
-];
-const foundCI = ciCandidates.filter(([p]) => existsSync(join(cwd, p))).map(([, n]) => n);
-const ciFiles = ciCandidates.filter(([p]) => existsSync(join(cwd, p))).map(([p]) => p);
-let ciHasSopCheck = false;
-for (const cf of ciFiles) {
-  const t = readText(join(cwd, cf));
-  if (/sop-check|sop:check/.test(t)) ciHasSopCheck = true;
-}
-facts.ci = { detected: foundCI, files: ciFiles, hasSopCheck: ciHasSopCheck };
+// 与门禁共用 scan-lib 的同一套判定：这里的 hasSopCheck 会渲染进 debt.mdc，
+// 门禁的 [CI] 告警也基于同一事实。两处各写一套必然分叉，
+// 分叉后账本说「已接入」、门禁说「没接入」，用户不知道该信谁。
+const ciFiles = expandCiFiles(CI_CANDIDATES, {
+  exists: (p) => existsSync(join(cwd, p)),
+  listDir: (p) => readdirSync(join(cwd, p)),
+}).map((f) => ({ ...f, text: readText(join(cwd, f.path)) }));
+const ciInfo = detectGateInvocation(ciFiles, scripts);
+facts.ci = {
+  detected: [...new Set(ciFiles.map((f) => f.name))],
+  files: ciFiles.map((f) => f.path),
+  hasSopCheck: ciInfo.invoked,
+  via: ciInfo.via,
+  how: ciInfo.how,
+  gateScripts: ciInfo.gateScriptKeys,
+};
 
 // ── 12. 硬编码色值存量 ──────────────────────────────────────────────────────
 // 与 sop-check 门禁共用 scan-lib 的扫描逻辑，保证「基线数字」与「门禁数字」同口径。

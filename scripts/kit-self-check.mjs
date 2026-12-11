@@ -1650,6 +1650,153 @@ resetRules();
   else ok();
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 13. CI 接入判定：提供了命令 ≠ 有人执行
+//
+// 为什么这条要断言：
+//   这是「检查看起来接入了、实际没跑」的唯一入口——本 kit 反复警告这类问题，
+//   而它自己曾经两个方向都判错：
+//     · 假阴性：.github/workflows 是**目录**，被当文件读 → readFileSync 抛 EISDIR
+//       被 catch 成空串 → workflow 真的跑了门禁，也判为「未接入」。
+//     · 假阳性：package.json 里有 sop* 脚本就算「已接入」→ CI 从不跑门禁，
+//       告警却被抑制，用户以为接好了。
+//
+//   两个方向都要测：只测假阳性会漏掉「明明接好了却被一直念」；
+//   只测假阴性会漏掉「没接却不说」，后者更危险。
+//
+//   同时断言 scan-repo 的口径与门禁一致——它的结论会渲染进 debt.mdc，
+//   两处分叉的结果是账本说「是」、门禁说「否」，用户不知道该信谁。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const ciChecker = join(kitDir, "skills/sop-init/scripts/sop-check.mjs");
+  const ciScanner = join(kitDir, "skills/sop-init/scripts/scan-repo.mjs");
+  const ciRoot = join(tmpdir(), `sop-kit-ci-test-${process.pid}`);
+  rmrf(ciRoot);
+  mkdirSync(ciRoot, { recursive: true });
+
+  const lines = (...a) => a.join("\n") + "\n";
+  const CI_CASES = [
+    {
+      id: "direct",
+      desc: "workflow 真跑门禁（旧实现判为未接入）",
+      expect: true,
+      scripts: { "sop:check": "node scripts/sop-check.mjs" },
+      files: {
+        ".github/workflows/ci.yml": lines(
+          "name: CI", "on: push", "jobs:", "  c:", "    runs-on: ubuntu-latest",
+          "    steps:", "      - run: node scripts/sop-check.mjs"
+        ),
+      },
+    },
+    {
+      id: "uninvoked",
+      desc: "CI 不跑门禁，但 package.json 有 sop:check（旧实现被抑制）",
+      expect: false,
+      scripts: { "sop:check": "node scripts/sop-check.mjs" },
+      files: {
+        ".github/workflows/ci.yml": lines(
+          "name: CI", "on: push", "jobs:", "  c:", "    runs-on: ubuntu-latest",
+          "    steps:", "      - run: npm run build"
+        ),
+      },
+    },
+    {
+      id: "indirect",
+      desc: "CI 跑 npm run gate，而 gate 脚本里含门禁命令",
+      expect: true,
+      scripts: { gate: "eslint . && node scripts/sop-check.mjs" },
+      files: {
+        ".github/workflows/ci.yml": lines(
+          "name: CI", "jobs:", "  c:", "    steps:", "      - run: npm run gate"
+        ),
+      },
+    },
+    {
+      id: "commented",
+      desc: "调用被注释掉——看起来接入了，实际没跑",
+      expect: false,
+      scripts: { "sop:check": "node scripts/sop-check.mjs" },
+      files: {
+        ".github/workflows/ci.yml": lines(
+          "name: CI", "jobs:", "  c:", "    steps:",
+          "      # - run: npm run sop:check",
+          "      - run: npm run build"
+        ),
+      },
+    },
+    {
+      id: "noci",
+      desc: "完全没有 CI 配置",
+      expect: false,
+      scripts: { "sop:check": "node scripts/sop-check.mjs" },
+      files: {},
+    },
+    {
+      id: "jenkins",
+      desc: "Jenkinsfile 真跑门禁（单文件形态，不该被目录展开逻辑影响）",
+      expect: true,
+      scripts: {},
+      files: {
+        "Jenkinsfile": lines(
+          "pipeline {", "  stages {", '    stage("gate") {',
+          '      steps { sh "node scripts/sop-check.mjs" }', "    }", "  }", "}"
+        ),
+      },
+    },
+  ];
+
+  for (const c of CI_CASES) {
+    const dir = join(ciRoot, c.id);
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;\n", "utf8");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "ci-probe", scripts: c.scripts }), "utf8");
+    writeFileSync(join(dir, "sop.config.json"), JSON.stringify({
+      kit: { checkRemote: false },
+      checks: { requireHook: false, requireVerify: false, requireEnforcement: false },
+    }), "utf8");
+    for (const [p, content] of Object.entries(c.files)) {
+      mkdirSync(join(dir, p, ".."), { recursive: true });
+      writeFileSync(join(dir, p), content, "utf8");
+    }
+
+    const res = JSON.parse(run(process.execPath, [ciChecker, "--json"], { cwd: dir }).stdout || "{}");
+    const ciWarns = (res.warns || []).filter((w) => w.startsWith("[CI]"));
+    const got = res.metrics?.ciHasSopCheck;
+
+    if (got !== c.expect) {
+      fail(`[${c.desc}] 门禁判定 ciHasSopCheck=${got}，应为 ${c.expect}`);
+    } else ok();
+
+    // 判为已接入就不能再报 [CI]；判为未接入就必须报——否则等于没检查。
+    if (c.expect && ciWarns.length) {
+      fail(`[${c.desc}] 判为已接入却仍报 [CI] 告警：${ciWarns[0]}`);
+    } else if (!c.expect && !ciWarns.length) {
+      fail(`[${c.desc}] 判为未接入却没有 [CI] 告警——「检查看起来接入了、实际没跑」正是这条要防的`);
+    } else ok();
+
+    // 目录必须被展开成真实文件，否则判定依据是空串。
+    if (c.files[".github/workflows/ci.yml"]) {
+      const files = res.metrics?.ciFiles || [];
+      if (!files.includes(".github/workflows/ci.yml")) {
+        fail(`[${c.desc}] ciFiles 未展开目录：${JSON.stringify(files)}——拿目录当文件读，判定依据是空串`);
+      } else ok();
+    }
+
+    // 扫描器口径必须与门禁一致（它会渲染进 debt.mdc）。
+    run(process.execPath, [ciScanner], { cwd: dir });
+    const facts = readJSON(join(dir, ".sop", "scan.json")).ci || {};
+    if (facts.hasSopCheck !== c.expect) {
+      fail(`[${c.desc}] scan-repo 判定 ${facts.hasSopCheck}，门禁判定 ${c.expect}——两处口径分叉，账本与告警会互相矛盾`);
+    } else ok();
+  }
+
+  // 零匹配必须出声：一个用例都没跑就说明这段检查已静默失效。
+  if (CI_CASES.length < 6) fail("CI 接入判定的用例数不足——检查可能已静默失效");
+  else ok();
+
+  rmrf(ciRoot);
+}
+
 // 清理沙箱
 rmrf(sandbox);
 
