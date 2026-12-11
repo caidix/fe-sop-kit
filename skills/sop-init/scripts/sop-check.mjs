@@ -488,63 +488,116 @@ if (checks.maxFileLines !== false) {
 //
 //   找不到 debt.mdc 时跳过：不是所有项目都有账本（v4 项目、老项目），
 //   缺文件不等于账本说谎。
-if (checks.debtDocConsistency !== false) {
+//
+// 为什么做成函数而不是一段直落的代码：
+//   自动收敛会同步账本（第 10 节），同步之后**必须重新评估**。
+//   沿用同步之前算出的结论 = 报一条已经不成立的 FAIL；
+//   而无条件把它删掉（--refresh 的旧做法）更糟——会连带掩盖
+//   「与本次同步无关的真实账本错误」（比如某个数字被人工改坏）。
+//   重新评估是唯一诚实的做法：同步解决掉的自然消失，没解决的继续报。
+const DEBT_DOC_LABELS = {
+  styleColorCount: "样式层色值",
+  codeColorCount: "代码层色值",
+  totalColorCount: "色值合计",
+  consoleCount: "console 残留",
+  anyCount: "any 类型",
+};
+
+function evalDebtDoc() {
   const debtDoc = rulesFiles.find((f) => /(^|\/)debt\.mdc$/.test(f));
-  if (debtDoc) {
-    const docPath = rulePath(debtDoc);
-    const docText = readText(docPath);
-    const docNums = parseDebtNumbers(docText);
+  if (!debtDoc) return null;
+  const docPath = rulePath(debtDoc);
+  const docNums = parseDebtNumbers(readText(docPath));
 
-    // 只校验「文档里确实写了数字」的项。
-    // 文档没写某个数字（比如项目关了 any 检查）→ 无从校验，跳过。
-    const actual = {
-      styleColorCount: colorDebtNow ? colorDebtNow.style.length : null,
-      codeColorCount: colorDebtNow ? colorDebtNow.code.length : null,
-      totalColorCount: colorDebtNow ? colorDebtNow.total : null,
-      consoleCount: checks.consoleLog !== false ? metrics.consoleCount : null,
-      anyCount: checks.anyType !== false ? metrics.anyCount : null,
-    };
-    const labelOf = {
-      styleColorCount: "样式层色值",
-      codeColorCount: "代码层色值",
-      totalColorCount: "色值合计",
-      consoleCount: "console 残留",
-      anyCount: "any 类型",
-    };
+  // 只校验「文档里确实写了数字」的项。
+  // 文档没写某个数字（比如项目关了 any 检查）→ 无从校验，跳过。
+  const actual = {
+    styleColorCount: colorDebtNow ? colorDebtNow.style.length : null,
+    codeColorCount: colorDebtNow ? colorDebtNow.code.length : null,
+    totalColorCount: colorDebtNow ? colorDebtNow.total : null,
+    consoleCount: checks.consoleLog !== false ? metrics.consoleCount : null,
+    anyCount: checks.anyType !== false ? metrics.anyCount : null,
+  };
 
-    const stale = [];
-    const missing = [];
-    for (const k of Object.keys(labelOf)) {
-      const docV = docNums[k];
-      const actV = actual[k];
-      if (docV === null || actV === null) continue;   // 文档没写 或 该项未启用
-      if (docV !== actV) stale.push({ k, label: labelOf[k], doc: docV, act: actV });
-      if (actV > 0 && docV === 0) missing.push(labelOf[k]);
-    }
-
-    metrics.debtDocChecked = Object.keys(labelOf).filter(
-      (k) => docNums[k] !== null && actual[k] !== null
-    ).length;
-    metrics.debtDocStale = stale.length;
-
-    if (stale.length) {
-      const detail = stale.map((s) => `${s.label} 账本 ${s.doc} → 实际 ${s.act}`).join("；");
-      const optimistic = stale.some((s) => s.doc < s.act);
-      fail(
-        `[存量债账本] ${debtDoc} 里的数字与实际不符：${detail}。` +
-        (optimistic
-          ? "账本比现实乐观——这正是 v4 的老毛病（账面好看，实际在烂）。"
-          : "账本比现实悲观——会让人误以为还欠着债，白花清理成本。") +
-        " 跑 `node scripts/sop-check.mjs --refresh` 重新生成账本。"
-      );
-    }
-    if (missing.length) {
-      fail(
-        `[存量债账本] ${debtDoc} 未记录实际存在的${missing.join("、")}——账本漏项比数字错更危险（读者会以为这块是干净的）。` +
-        " 跑 `node scripts/sop-check.mjs --refresh` 重新生成账本。"
-      );
-    }
+  const stale = [];
+  const missing = [];
+  for (const k of Object.keys(DEBT_DOC_LABELS)) {
+    const docV = docNums[k];
+    const actV = actual[k];
+    if (docV === null || actV === null) continue;   // 文档没写 或 该项未启用
+    if (docV !== actV) stale.push({ k, label: DEBT_DOC_LABELS[k], doc: docV, act: actV });
+    if (actV > 0 && docV === 0) missing.push(DEBT_DOC_LABELS[k]);
   }
+
+  const messages = [];
+  if (stale.length) {
+    const detail = stale.map((s) => `${s.label} 账本 ${s.doc} → 实际 ${s.act}`).join("；");
+    const optimistic = stale.some((s) => s.doc < s.act);
+    messages.push(
+      `[存量债账本] ${debtDoc} 里的数字与实际不符：${detail}。` +
+      (optimistic
+        ? "账本比现实乐观——这正是 v4 的老毛病（账面好看，实际在烂）。"
+        : "账本比现实悲观——会让人误以为还欠着债，白花清理成本。") +
+      " 跑 `node scripts/sop-check.mjs --refresh` 重新生成账本。"
+    );
+  }
+  if (missing.length) {
+    messages.push(
+      `[存量债账本] ${debtDoc} 未记录实际存在的${missing.join("、")}——账本漏项比数字错更危险（读者会以为这块是干净的）。` +
+      " 跑 `node scripts/sop-check.mjs --refresh` 重新生成账本。"
+    );
+  }
+
+  return {
+    file: debtDoc,
+    messages,
+    checked: Object.keys(DEBT_DOC_LABELS).filter((k) => docNums[k] !== null && actual[k] !== null).length,
+    staleCount: stale.length,
+  };
+}
+
+// 关闭账本检查 = 不校验，也**不碰**账本文件（收敛同步同样跳过）——
+// 用户显式关掉的检查，脚本不该背着他改文件。
+const debtDocOn = checks.debtDocConsistency !== false;
+if (debtDocOn) {
+  const first = evalDebtDoc();
+  if (first) {
+    metrics.debtDocChecked = first.checked;
+    metrics.debtDocStale = first.staleCount;
+    fails.push(...first.messages);
+  }
+}
+
+// 同步账本——--refresh 与自动收敛共用一条路径。
+// 两处各写一套必然分叉，而分叉的后果正是这个缺陷本身：
+// 一条路径同步了、另一条没有，于是账本永远停在旧值。
+function syncDebtDoc(values, opts) {
+  const debtDoc = rulesFiles.find((f) => /(^|\/)debt\.mdc$/.test(f));
+  if (!debtDoc) return { updated: false, file: null };
+  const docPath = rulePath(debtDoc);
+  try {
+    const before = readText(docPath);
+    const after = updateDebtNumbers(before, values, opts);
+    if (after === before) return { updated: false, file: debtDoc };
+    writeFileSync(docPath, after, "utf8");
+    return { updated: true, file: debtDoc };
+  } catch (e) {
+    fail(`无法同步存量债账本 ${debtDoc}：${e.message}`);
+    return { updated: false, file: debtDoc, error: e };
+  }
+}
+
+// 同步之后重新评估：把先前推入的账本 FAIL 换成基于新账本的结论。
+function reevalDebtDoc() {
+  if (!debtDocOn) return;
+  const fresh = evalDebtDoc();
+  if (!fresh) return;
+  for (let i = fails.length - 1; i >= 0; i--) {
+    if (/^\[存量债账本\]/.test(fails[i])) fails.splice(i, 1);
+  }
+  fails.push(...fresh.messages);
+  metrics.debtDocChecked = fresh.checked;
+  metrics.debtDocStale = fresh.staleCount;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -866,6 +919,35 @@ if (!hasBaseline) {
         // 用户该知道基线里多了什么、以及这些存量是可以被清理掉的。
         warn(`[存量债] 基线新增了 ${adoptedItems.length} 项指标（${adoptedItems.join("、")}），当前值已记为存量——存量不阻断，但清理掉会自动收敛。这是升级到全指标基线的一次性动作。`);
       }
+
+      // ── 基线收敛了，账本必须跟着走 ──
+      //
+      // 为什么必须同步（这正是本次修的缺陷）：
+      //   基线自动收敛、账本停在旧值 → 第 6.5 节判 FAIL → 团队正常清债却被门禁拦住，
+      //   而且是**连续** FAIL：再跑一次还是错，直到有人手动 --refresh。
+      //   「做得越好越红」是最容易逼团队关掉检查的形态。
+      //
+      // 为什么只同步变了的字段（only）：
+      //   · 新增回归的字段（delta > 0）基线没动，账本也不该动——
+      //     把回归写进账本 = 把回归记成已接受的存量 = 门禁自我解除武装。
+      //   · 与本次收敛无关的字段一律原样保留，不顺手改掉人工内容。
+      //
+      // 为什么不允许补区块（allowAppend: false）：
+      //   账本缺区块是真实缺口，该由第 6.5 节判 FAIL 让人去修，
+      //   不该被一次清债顺手补上——那会掩盖问题。
+      if (debtDocOn) {
+        const changed = Object.keys(DEBT_DOC_LABELS).filter((k) => {
+          const before = baseline ? baseline[k] : undefined;
+          return Number.isFinite(next[k]) && Number(before) !== Number(next[k]);
+        });
+        if (changed.length) {
+          const syncRes = syncDebtDoc(next, { only: changed, allowAppend: false });
+          metrics.debtDocConverged = changed;
+          metrics.debtDocUpdated = syncRes.updated;
+          // 同步之后必须重新评估，不能沿用同步之前算出的 FAIL。
+          reevalDebtDoc();
+        }
+      }
     } catch (e) {
       warn(`无法收敛基线：${e.message}`);
     }
@@ -921,36 +1003,27 @@ if (REFRESH) {
     // 为什么用基线值 b 而不是实测值：
     //   b 就是本次 refresh 确立的基线，账本与它一致才谈得上「同一份现实」。
     //   （实测值与 b 在 refresh 场景下本就相等，但语义上该以基线为准。）
-    const debtDocFile = rulesFiles.find((f) => /(^|\/)debt\.mdc$/.test(f));
-    let debtDocUpdated = false;
-    if (debtDocFile) {
-      const docPath = rulePath(debtDocFile);
-      try {
-        const before = readText(docPath);
-        const after = updateDebtNumbers(before, {
-          styleColorCount: b.styleColorCount,
-          codeColorCount: b.codeColorCount,
-          totalColorCount: b.totalColorCount,
-          consoleCount: b.consoleCount,
-          anyCount: b.anyCount,
-        });
-        if (after !== before) {
-          writeFileSync(docPath, after, "utf8");
-          debtDocUpdated = true;
-        }
-      } catch (e) {
-        fail(`无法同步存量债账本 ${debtDocFile}：${e.message}`);
-      }
-    }
+    //
+    // 与自动收敛共用 syncDebtDoc —— 两处各写一套必然分叉，
+    // 而分叉的后果正是这个缺陷本身：一条路径同步了、另一条没有。
+    const syncRes = syncDebtDoc({
+      styleColorCount: b.styleColorCount,
+      codeColorCount: b.codeColorCount,
+      totalColorCount: b.totalColorCount,
+      consoleCount: b.consoleCount,
+      anyCount: b.anyCount,
+    });
+    const debtDocFile = syncRes.file;
+    const debtDocUpdated = syncRes.updated;
     metrics.debtDocUpdated = debtDocUpdated;
 
-    // 账本同步后，第 6.5 节那条「账本与实际不符」的 FAIL 已经不成立了——
-    // 它是在 refresh 之前算的（那时账本确实还是旧的）。
-    // 必须显式移除，否则会出现「刚 refresh 完就报账本不一致」的自相矛盾。
-    const debtDocFailIdx = fails.findIndex((m) => /^\[存量债账本\]/.test(m));
-    if (debtDocFailIdx >= 0) {
-      fails.splice(debtDocFailIdx, 1);
-    }
+    // 同步之后**重新评估**，而不是无条件删掉那条 FAIL。
+    //
+    // 旧实现只删第一条匹配项（findIndex + splice）：
+    //   · 若同步后仍有不一致（账本格式被人工改坏、某项检查刚被关掉导致口径变化），
+    //     那条 FAIL 会被静默吞掉——门禁显示通过，账本其实还在骗人。
+    //   重新评估让「同步解决掉的自然消失，没解决的继续报」。
+    reevalDebtDoc();
 
     // 注意：这里绝不能直接 console.log。
     // --json 模式下 stdout 必须是纯 JSON，否则消费方（CI 脚本、hook）

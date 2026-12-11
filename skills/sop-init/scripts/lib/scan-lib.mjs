@@ -280,9 +280,19 @@ export function renderDebtSections(d, repeatColors = []) {
  *
  * @param {string} text    debt.mdc 原文
  * @param {object} d       新数字（同 renderDebtSections 的入参）
+ * @param {{only?: string[], allowAppend?: boolean}} [opts]
+ *   only        只改这些字段，其余行**原样保留**。自动收敛用：只同步真正变了的数字，
+ *               不顺手改掉与本次收敛无关的内容——更不能把「新增回归」写进账本
+ *               （那等于把回归记成已接受的存量）。
+ *   allowAppend 是否允许补区块（默认 true，保持 --refresh 的原行为）。
+ *               自动收敛必须传 false：账本缺区块是**真实缺口**，该由门禁判 FAIL
+ *               让人去修，不该被一次清债顺手补上——那会掩盖问题。
  * @returns {string} 更新后的文本
  */
-export function updateDebtNumbers(text, d) {
+export function updateDebtNumbers(text, d, opts = {}) {
+  const only = Array.isArray(opts.only) ? new Set(opts.only) : null;
+  const allowAppend = opts.allowAppend !== false;
+  const on = (k) => !only || only.has(k);
   const lines = text.split(/\r?\n/);
   const out = [];
   let i = 0;
@@ -310,11 +320,11 @@ export function updateDebtNumbers(text, d) {
       while (i < lines.length && /^\|/.test(lines[i])) {
         const row = lines[i];
         if (/^\|\s*样式层\s*\|/.test(row)) {
-          out.push(`| 样式层 | ${d.styleColorCount} |`);
+          out.push(on("styleColorCount") ? `| 样式层 | ${d.styleColorCount} |` : row);
         } else if (/^\|\s*代码层\s*\|/.test(row)) {
-          out.push(`| 代码层 | ${d.codeColorCount} |`);
+          out.push(on("codeColorCount") ? `| 代码层 | ${d.codeColorCount} |` : row);
         } else if (/^\|\s*\*\*合计\*\*/.test(row)) {
-          out.push(`| **合计** | **${d.totalColorCount}** |`);
+          out.push(on("totalColorCount") ? `| **合计** | **${d.totalColorCount}** |` : row);
         } else out.push(row);
         i++;
       }
@@ -330,10 +340,10 @@ export function updateDebtNumbers(text, d) {
       while (i < lines.length && !/^##\s/.test(lines[i])) {
         const l = lines[i];
         if (/^-\s*`console\.\*`/.test(l)) {
-          out.push(`- \`console.*\`：${d.consoleCount} 处`);
+          out.push(on("consoleCount") ? `- \`console.*\`：${d.consoleCount} 处` : l);
           hasEntropyRows = true;
         } else if (/^-\s*`any`/.test(l)) {
-          out.push(`- \`any\`：${d.anyCount} 处`);
+          out.push(on("anyCount") ? `- \`any\`：${d.anyCount} 处` : l);
           hasEntropyRows = true;
         } else out.push(l);
         i++;
@@ -343,13 +353,13 @@ export function updateDebtNumbers(text, d) {
 
     // ── 游离的 console/any 行（没有区块标题时也要能更新）──
     if (/^-\s*`console\.\*`/.test(line)) {
-      out.push(`- \`console.*\`：${d.consoleCount} 处`);
+      out.push(on("consoleCount") ? `- \`console.*\`：${d.consoleCount} 处` : line);
       hasEntropyRows = true;
       i++;
       continue;
     }
     if (/^-\s*`any`/.test(line)) {
-      out.push(`- \`any\`：${d.anyCount} 处`);
+      out.push(on("anyCount") ? `- \`any\`：${d.anyCount} 处` : line);
       hasEntropyRows = true;
       i++;
       continue;
@@ -367,7 +377,7 @@ export function updateDebtNumbers(text, d) {
   // 实测踩过的坑：只看标题会以为区块齐全，于是不补，
   // 账本里「## 代码熵」标题下空着，读者以为这块是干净的。
   // 必须区别于情况 3——另起一个同名标题会得到「空标题 + 满标题」两份。
-  if (needEntropy && hasEntropySection && !hasEntropyRows) {
+  if (allowAppend && needEntropy && hasEntropySection && !hasEntropyRows) {
     const filled = [];
     for (let k = 0; k < out.length; k++) {
       const l = out[k];
@@ -393,7 +403,7 @@ export function updateDebtNumbers(text, d) {
   const appendColor = needColor && !hasColorSection;
   const appendEntropy = needEntropy && !hasEntropySection;
 
-  if (appendColor || appendEntropy) {
+  if (allowAppend && (appendColor || appendEntropy)) {
     // 剥掉尾部空行。
     //
     // 注意：split 之后，原文末尾的换行会变成最后一个空字符串元素。

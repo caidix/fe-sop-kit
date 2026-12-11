@@ -1231,6 +1231,182 @@ resetRules();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 8b-3. 基线**自动收敛**必须同步账本
+//
+// 背景：第 10 节在「当前 < 基线」时自动把基线降下来（单向棘轮），
+// 但旧实现只写 baseline.json，从不回头改 debt.mdc。
+// 于是正常清债之后：基线降了、账本停在旧值 → 第 6.5 节判 FAIL →
+// **连续** FAIL（再跑一次还是错），直到有人手动 --refresh。
+// 「做得越好越红」是最容易逼团队关掉检查的形态。
+//
+// 这条与 8b-2（--refresh 同步账本）是两条独立路径，
+// 只测 refresh 的话，这条路径坏了自检照样全绿。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const convDir = join(tmpdir(), `sop-kit-converge-${process.pid}`);
+  rmrf(convDir);
+  mkdirSync(join(convDir, "src"), { recursive: true });
+  mkdirSync(join(convDir, ".codebuddy", "rules"), { recursive: true });
+  mkdirSync(join(convDir, "scripts", "lib"), { recursive: true });
+  writeFileSync(join(convDir, "package.json"), JSON.stringify({ name: "conv-demo", version: "1.0.0" }), "utf8");
+  // 沙箱必须是一个**已初始化**的项目，否则门禁会先判「没有 CODEBUDDY.md」
+  // 「没有常驻铁律层」——那些 FAIL 与本次要测的收敛行为无关，
+  // 却会让「清债后门禁放行」这条断言恒失败。
+  writeFileSync(join(convDir, "sop.config.json"), JSON.stringify({
+    kit: { repo: "https://github.com/caidix/fe-sop-kit", branch: "master", commit: "0".repeat(40), checkRemote: false },
+    checks: { requireHook: false, requireVerify: false, requireEnforcement: false },
+  }, null, 2), "utf8");
+  writeFileSync(join(convDir, "CODEBUDDY.md"), [
+    "<!-- SOP-KIT-REPO: https://github.com/caidix/fe-sop-kit -->",
+    `<!-- SOP-KIT-COMMIT: ${"0".repeat(40)} -->`,
+    "<!-- SOP-VERSION: 5.1 -->",
+    "",
+    "# 项目指引",
+    "",
+  ].join("\n"), "utf8");
+  writeFileSync(join(convDir, ".codebuddy", "rules", "baseline.mdc"), [
+    "---", "description: 常驻铁律", "alwaysApply: true", "---", "# 铁律", "",
+  ].join("\n"), "utf8");
+  cpSync(join(kitDir, "skills/sop-init/scripts/sop-check.mjs"), join(convDir, "scripts", "sop-check.mjs"));
+  cpSync(join(kitDir, "skills/sop-init/scripts/lib/scan-lib.mjs"), join(convDir, "scripts", "lib", "scan-lib.mjs"));
+  const convChecker = join(convDir, "scripts", "sop-check.mjs");
+  const convDebt = join(convDir, ".codebuddy", "rules", "debt.mdc");
+  const convSrc = join(convDir, "src", "a.ts");
+
+  const srcWith = (consoles, anys) =>
+    ["export function f(): void {",
+      ...consoles.map((c) => `  console.log("${c}");`),
+      ...anys.map((a) => `  const v${a}: any = ${a};`),
+      "  void 0;",
+      "}",
+      ""].join("\n");
+
+  const LEDGER = [
+    "---",
+    "description: 存量债账本",
+    "alwaysApply: false",
+    "---",
+    "# 存量债账本",
+    "",
+    "## 代码熵",
+    "",
+    "- `console.*`：2 处",
+    "- `any`：1 处",
+    "",
+  ].join("\n");
+
+  const gate = (args = ["--json"]) =>
+    JSON.parse(run(process.execPath, [convChecker, ...args], { cwd: convDir }).stdout || "{}");
+  const docNum = (re) => {
+    const m = re.exec(readText(convDebt));
+    return m ? Number(m[1]) : null;
+  };
+  const CONSOLE_RE = /`console\.\*`[：:]\s*(\d+)\s*处/;
+  const ANY_RE = /`any`[：:]\s*(\d+)\s*处/;
+  const ledgerFails = (r) => (r.fails || []).filter((f) => /存量债账本/.test(f));
+
+  // ── (a) 正常清债：基线收敛 + 账本同步 + 门禁放行 ──
+  writeFileSync(convSrc, srcWith(["one", "two"], [1]), "utf8");
+  writeFileSync(convDebt, LEDGER, "utf8");
+  gate(["--refresh", "--json"]);
+  const base0 = readJSON(join(convDir, ".sop", "baseline.json")) || {};
+  if (Number(base0.consoleCount) !== 2) {
+    fail(`测试前提不成立：基线 console=${base0.consoleCount}，应为 2`);
+  } else ok();
+
+  writeFileSync(convSrc, srcWith(["one"], [1]), "utf8");   // 清掉一处 console
+  const r1 = gate();
+  if (!(r1.metrics || {}).baselineConverged) {
+    fail("清债后基线未自动收敛——前提不成立，后面的断言没有意义");
+  } else ok();
+  if (docNum(CONSOLE_RE) !== 1) {
+    fail(`基线自动收敛后账本没同步（账本 console=${docNum(CONSOLE_RE)}，实际 ${r1.metrics.consoleCount}）——清债反而被门禁拦住`);
+  } else ok();
+  if (!((r1.metrics || {}).debtDocConverged || []).includes("consoleCount")) {
+    fail("收敛时未记录同步了哪些字段（metrics.debtDocConverged）——出了问题无法定位");
+  } else ok();
+  if (ledgerFails(r1).length) {
+    fail(`基线收敛同步账本后仍判账本不一致：${ledgerFails(r1)[0].slice(0, 120)}`);
+  } else ok();
+  if (r1.ok !== true) {
+    fail(`正常清债后门禁未放行（ok=${r1.ok}）——「做得越好越红」会逼团队关掉检查`);
+  } else ok();
+
+  // ── (b) 必须**连续**通过：旧缺陷的表现是每次跑都 FAIL ──
+  const r2 = gate();
+  if (ledgerFails(r2).length || r2.ok !== true) {
+    fail(`第二次跑门禁仍不通过（ok=${r2.ok}）——旧缺陷正是「连续 FAIL 直到手动 --refresh」`);
+  } else ok();
+
+  // ── (c) 回归字段不得被写进账本 ──
+  // 把回归记进账本 = 把回归记成已接受的存量 = 门禁自我解除武装。
+  writeFileSync(convSrc, srcWith(["one", "two"], [1]), "utf8");
+  gate(["--refresh", "--json"]);
+  writeFileSync(convSrc, srcWith(["one"], [1, 2]), "utf8");   // console 收敛 + any 回归
+  const r3 = gate();
+  if (docNum(CONSOLE_RE) !== 1) {
+    fail(`收敛字段未同步（账本 console=${docNum(CONSOLE_RE)}，应为 1）`);
+  } else ok();
+  if (docNum(ANY_RE) !== 1) {
+    fail(`回归字段被写进了账本（账本 any=${docNum(ANY_RE)}，实际 ${r3.metrics.anyCount}）——等于把回归记成已接受的存量`);
+  } else ok();
+  if (!(r3.fails || []).some((f) => /比基线多/.test(f))) {
+    fail("新增违规未触发「比基线多」——回归必须继续被拦住");
+  } else ok();
+  if (!ledgerFails(r3).length) {
+    fail("回归导致账本比现实乐观，却未判账本不一致——账本在骗人却无人拦截");
+  } else ok();
+
+  // ── (d) 与本次收敛无关的真实账本错误不得被掩盖 ──
+  // 旧 --refresh 实现无条件删掉那条 FAIL，会连带吞掉这类问题；
+  // 收敛同步如果也这么做，等于换了个地方犯同一个错。
+  writeFileSync(convSrc, srcWith(["one", "two"], [1]), "utf8");
+  gate(["--refresh", "--json"]);
+  writeFileSync(convDebt, readText(convDebt).replace(ANY_RE, "`any`：999 处"), "utf8");   // 人工改坏
+  writeFileSync(convSrc, srcWith(["one"], [1]), "utf8");                                  // console 收敛
+  const r4 = gate();
+  if (docNum(CONSOLE_RE) !== 1) {
+    fail(`收敛字段未同步（账本 console=${docNum(CONSOLE_RE)}，应为 1）`);
+  } else ok();
+  if (!ledgerFails(r4).some((f) => /any/.test(f))) {
+    fail("与收敛无关的账本错误（any 写成 999）被掩盖了——同步后必须重新评估，而不是无条件删掉 FAIL");
+  } else ok();
+
+  // ── (e) 收敛不得顺手补区块 ──
+  // 账本缺区块是真实缺口，该由门禁判 FAIL 让人去修，不该被一次清债补上。
+  //
+  // 构造方式：**两行都要删**。只删 console 行的话 any 行还在，
+  // updateDebtNumbers 的 hasEntropyRows 为真，「标题在但内容行不在」这条
+  // 补区块路径根本不会被触发——第一版就是这么写的，变异测试证明它恒真。
+  writeFileSync(convSrc, srcWith(["one", "two"], [1]), "utf8");
+  gate(["--refresh", "--json"]);
+  writeFileSync(convDebt, readText(convDebt)
+    .replace(/^-\s*`console\.\*`[^\n]*\n/m, "")
+    .replace(/^-\s*`any`[^\n]*\n/m, ""), "utf8");
+  const guttedDoc = readText(convDebt);
+  if (CONSOLE_RE.test(guttedDoc) || ANY_RE.test(guttedDoc)) {
+    fail("测试构造有误：账本里仍有代码熵内容行，补区块路径测不到");
+  } else ok();
+  writeFileSync(convSrc, srcWith(["one"], [1]), "utf8");
+  gate();
+  if (readText(convDebt) !== guttedDoc) {
+    fail("收敛顺手补了账本区块——缺区块是真实缺口，不该被清债掩盖");
+  } else ok();
+
+  // ── (f) 人工补充的内容必须原样保留 ──
+  writeFileSync(convSrc, srcWith(["one", "two"], [1]), "utf8");
+  gate(["--refresh", "--json"]);
+  writeFileSync(convDebt, readText(convDebt) + "\n## 人工备注\n\n这段是人写的，收敛时不能丢。\n", "utf8");
+  writeFileSync(convSrc, srcWith(["one"], [1]), "utf8");
+  gate();
+  if (!/这段是人写的，收敛时不能丢。/.test(readText(convDebt))) {
+    fail("收敛同步账本时把人工补充的内容弄丢了");
+  } else ok();
+
+  rmrf(convDir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 8c. 基线必须入库（否则 CI 永远红）
 //
 // 背景：.sop/ 里有两个文件，性质完全不同——
