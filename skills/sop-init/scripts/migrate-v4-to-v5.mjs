@@ -18,6 +18,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, copyFil
 import { join, dirname } from "path";
 import { spawnSync } from "child_process";
 import { tmpdir } from "os";
+import { resolveKitSource, resolveKitVersion } from "./lib/kit-source.mjs";
 
 const argv = process.argv.slice(2);
 const DRY = argv.includes("--dry-run");
@@ -46,15 +47,24 @@ const legacyContext = join(cwd, "ai-context");
 const hasV4 = existsSync(legacyAgents) || existsSync(legacyRules);
 const hasV5 = existsSync(join(cwd, "CODEBUDDY.md")) || existsSync(join(cwd, ".codebuddy", "rules"));
 
-if (!hasV4) {
-  console.log(hasV5
-    ? "ℹ️  已经是 v5 结构（或未初始化），无需迁移。"
-    : "ℹ️  没有检测到 v4.x 的 AGENTS.md / ai-context/rules/，无需迁移。");
+// 三种模式，而不是「有 v4 才做事」：
+//   migrate —— v4 → v5，搬旧内容（原有能力）
+//   update  —— v5 → v5，刷新溯源与门禁脚本（此前完全缺失）
+//   none    —— 两者都没有，直接退出
+//
+// ⚠️ 早期只有前两种的「有 v4」分支：检测到 v5 结构就打印「无需迁移」并 exit(0)。
+// 于是**已初始化的项目没有任何 kit 工具可以更新它**——README 写着
+// 「更新 SOP → 同步最新 rules」，但那条路径根本不存在。叠加溯源链路断裂
+// （commit 永远 unknown），项目既检测不到新版本，也升级不了。
+const MODE = hasV4 ? "migrate" : (hasV5 ? "update" : "none");
+
+if (MODE === "none") {
+  console.log("ℹ️  没有检测到 v4.x 的 AGENTS.md / ai-context/rules/，也没有 v5 结构，无需迁移或更新。");
   process.exit(0);
 }
 // ── 已有 v5 结构的处理 ──────────────────────────────────────────────────────
 // 关键：项目里可能已经有**人工精心写的**原生规则（质量通常远高于脚本生成稿）。
-//   典型例子：ticket-auction 的 baseline RULE.mdc 写了「金额只用整数分」
+//   典型例子：某项目的 baseline RULE.mdc 写了「金额只用整数分」
 //   「生产禁 mock」「接口全是 MSW mock」——这些是脚本永远读不出来的项目私有知识。
 // 所以：**人工规则永不覆盖**，脚本生成的规则另存为不同文件名。
 const existingRules = [];
@@ -73,7 +83,15 @@ if (existsSync(join(cwd, ".codebuddy", "rules"))) {
   }
 }
 
-if (hasV5 && existingRules.length) {
+if (MODE === "update") {
+  // update 模式的目的就是「更新已有 v5 项目」，所以不能沿用 migrate 的
+  // 「已存在 v5 → 要求 --force」守卫——那会让唯一的升级入口一开口就拒绝。
+  // 安全性由 gen-rules 的碰撞检测保证：人工规则永不覆盖，脚本稿另存 *.auto.*。
+  console.log("🔄 检测到 v5 项目，执行更新（刷新溯源 + 门禁脚本）。");
+  if (existingRules.length) {
+    console.log(`   已有规则 ${existingRules.length} 个，**原样保留**；脚本稿另存为 *.auto.mdc 供对比。`);
+  }
+} else if (hasV5 && existingRules.length) {
   console.log(`ℹ️  检测到已有的原生规则（${existingRules.length} 个），将**原样保留**：`);
   for (const r of existingRules) console.log(`   · ${r.path}（${r.size} 字符）`);
   console.log("   脚本生成的规则会另存为 *.auto.mdc，不覆盖人工内容。");
@@ -180,6 +198,34 @@ function mdcFrontmatter({ description, alwaysApply }) {
   ].join("\n");
 }
 
+// 迁移会生成 legacy-*.mdc（按需加载），但 entry 的规则表是 gen-rules 硬编码的三行，
+// 而 gen-rules 在迁移之前就跑完了——它看不见这些文件。
+// 不补登记 = 文件存在但没人知道：AI 不会去读，几十 K 内容既不产生作用，
+// 「待拆分」的提示也没人看见。所以迁移必须顺手把指路牌补上。
+function registerOnDemandInEntry(entryPath, rows) {
+  if (!rows.length || !existsSync(entryPath)) return 0;
+  const text = readFileSync(entryPath, "utf8");
+  const lines = text.split("\n");
+  const head = lines.findIndex((l) => /^\|\s*文件\s*\|/.test(l));
+  if (head === -1) return 0;
+  let last = head;
+  while (last + 1 < lines.length && lines[last + 1].trim().startsWith("|")) last++;
+
+  const fresh = rows.filter((r) => !text.includes(r.file));
+  if (!fresh.length) return 0; // 幂等：重跑不重复插
+
+  const added = fresh.map(
+    (r) => `| \`${r.file}\` | 按需（${r.chars} 字符） | 自 v4 迁移的 ${r.source} 规则，按 \`##\` 章节读，待拆分 |`
+  );
+  lines.splice(last + 1, 0, ...added);
+  // 补登记后文件数变了，旧文案「另外两个」就成了谎话
+  const patched = lines.join("\n").replace("另外两个由 harness", "其余由 harness");
+  writeFileSync(entryPath, patched, "utf8");
+  return fresh.length;
+}
+
+const migratedOnDemand = [];
+
 if (existsSync(legacyRules)) {
   const v4Files = readdirSafe(legacyRules).filter((f) => f.endsWith(".md"));
   // 文件操作指向 stageDir（dry-run 时是暂存区），计划里展示的仍是项目相对路径
@@ -212,6 +258,7 @@ if (existsSync(legacyRules)) {
         mkdirSync(rulesOut, { recursive: true });
         writeFileSync(join(rulesOut, destName), content, "utf8");
       }
+      migratedOnDemand.push({ file: `.codebuddy/rules/${destName}`, chars: body.length, source: slug });
       say(`  ↳ ${name} → .codebuddy/rules/${destName}（${body.length} 字符，按需加载，不占常驻）`);
     }
 
@@ -242,6 +289,19 @@ if (existsSync(legacyRules)) {
       writeFileSync(targetPath, base, "utf8");
     }
     say(`  ↳ ${small.map((s) => s.name).join(", ")} → ${targetDisplay}（${small.length} 块，待拆分）`);
+  }
+}
+
+// ── 3.5 把新生成的按需文件登记进入口 ────────────────────────────────────────
+if (migratedOnDemand.length) {
+  const registered = registerOnDemandInEntry(join(stageDir, "CODEBUDDY.md"), migratedOnDemand);
+  say("");
+  say("── 3.5 入口登记 ──");
+  if (registered) {
+    planAdd("edit", "CODEBUDDY.md", "CODEBUDDY.md", `规则表补登记 ${registered} 个按需文件`);
+    say(`  ↳ 规则表补 ${registered} 行（否则 legacy 文件存在但无人知晓）`);
+  } else {
+    say("  ↳ 跳过：CODEBUDDY.md 不存在或已登记（扫描失败时走降级路径）");
   }
 }
 
@@ -354,6 +414,69 @@ if (existsSync(pkgPath)) {
   }
 }
 
+// ── 7. 刷新溯源（update 模式的核心）──────────────────────────────────────────
+// 为什么必须单独做：gen-rules 的 emit() 遇到已存在的 CODEBUDDY.md 会另存
+// CODEBUDDY.auto.md，**不会**改动原文件。所以 update 模式下原文件的
+// SOP-KIT-COMMIT / SOP-VERSION 会永远停在旧值——门禁的版本漂移与
+// 「kit commit 记录无效」告警无法通过「更新 SOP」消除。
+//
+// 早期项目里这些值是 "unknown"（溯源链路断裂所致），必须能被真正替换掉：
+// 判据用「是不是 sha」而非「是否为空」，否则 truthy 的 "unknown" 会被永久保留。
+if (MODE === "update") {
+  say("");
+  say("── 5. 刷新 kit 溯源 ──");
+  const src = resolveKitSource();
+  const ver = resolveKitVersion();
+  const shaRe = /^[0-9a-f]{7,40}$/i;
+
+  // CODEBUDDY.md：逐行替换三个溯源标记，不动其余内容
+  const entryFile = join(stageDir, "CODEBUDDY.md");
+  if (existsSync(entryFile)) {
+    const before = readText(entryFile);
+    const after = before
+      .replace(/<!--\s*SOP-KIT-REPO:\s*\S+\s*-->/, `<!-- SOP-KIT-REPO: ${src.repo} -->`)
+      .replace(/<!--\s*SOP-KIT-COMMIT:\s*\S+\s*-->/, `<!-- SOP-KIT-COMMIT: ${src.commit} -->`)
+      .replace(/<!--\s*SOP-VERSION:\s*[\d.]+\s*-->/, ver ? `<!-- SOP-VERSION: ${ver} -->` : "<!-- SOP-VERSION: unknown -->");
+    if (after !== before) {
+      planAdd("edit", "CODEBUDDY.md", "CODEBUDDY.md", `刷新溯源：commit ${src.commit.slice(0, 7)}${ver ? ` / v${ver}` : ""}`);
+      if (!DRY) writeFileSync(entryFile, after, "utf8");
+      say(`  ✓ CODEBUDDY.md 溯源已刷新（commit ${src.commit.slice(0, 7)}${ver ? `，v${ver}` : ""}）`);
+    } else {
+      say("  · CODEBUDDY.md 溯源已是最新，未改动");
+    }
+  } else {
+    say("  ⚠ 未找到 CODEBUDDY.md，跳过入口溯源刷新");
+  }
+
+  // sop.config.json：只改 kit.* 与 version，不碰项目自己的调优项
+  const cfgFile = join(stageDir, "sop.config.json");
+  if (existsSync(cfgFile)) {
+    try {
+      const cur = JSON.parse(readText(cfgFile));
+      const prevCommit = String(cur.kit?.commit || "");
+      const prevVersion = String(cur.version || "");
+      cur.kit = { ...(cur.kit || {}), repo: cur.kit?.repo || src.repo, branch: cur.kit?.branch || "master", commit: src.commit };
+      if (ver) cur.version = ver;
+      if (prevCommit !== src.commit || prevVersion !== String(cur.version)) {
+        planAdd("edit", "sop.config.json", "sop.config.json", `刷新 kit.commit${shaRe.test(src.commit) ? "" : "（仍非 sha，kit 未装或不在仓库布局）"}`);
+        if (!DRY) writeFileSync(cfgFile, JSON.stringify(cur, null, 2) + "\n", "utf8");
+        say(`  ✓ sop.config.json 溯源已刷新（commit ${src.commit.slice(0, 7)}）`);
+      } else {
+        say("  · sop.config.json 溯源已是最新，未改动");
+      }
+    } catch (e) {
+      say(`  ⚠ 无法刷新 sop.config.json：${e.message}`);
+    }
+  } else {
+    say("  ⚠ 未找到 sop.config.json，跳过配置溯源刷新");
+  }
+
+  if (!shaRe.test(src.commit)) {
+    say("  ⚠ 未能解析出真实 commit（kit 未安装到用户级，或不在 kit 仓库布局下运行）——");
+    say("    先执行 bash scripts/install.sh，再重跑本命令。");
+  }
+}
+
 // ── 输出 ────────────────────────────────────────────────────────────────────
 console.log(log.join("\n"));
 console.log("");
@@ -363,6 +486,15 @@ if (DRY) {
   console.log(`\n共 ${plan.length} 项操作。去掉 --dry-run 执行。`);
   // 暂存区只用于演练，随手清掉——不留垃圾在系统 temp 里
   try { rmSync(stageDir, { recursive: true, force: true }); } catch {}
+} else if (MODE === "update") {
+  console.log(`── 更新完成（${plan.length} 项操作）──`);
+  console.log("");
+  console.log("⚠️  还需要你确认：");
+  console.log("   1. 若生成了 *.auto.mdc / CODEBUDDY.auto.md，与人工规则对比后决定取舍");
+  console.log("      （人工规则优先，不要用 auto 版覆盖）");
+  console.log("   2. 存量债数字有变化时，跑 node scripts/sop-check.mjs --refresh 同步基线与账本");
+  console.log("");
+  console.log("然后跑一次门禁确认：node scripts/sop-check.mjs");
 } else {
   console.log(`── 迁移完成（${plan.length} 项操作）──`);
   console.log("");

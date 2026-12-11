@@ -171,7 +171,7 @@ export function globToRegExp(g) {
 //   v5.0 的 bug：gen-rules 从 scan.json 渲染 debt.mdc（一次性快照），
 //   而 sop-check --refresh 只更新 baseline.json，从不回头改 debt.mdc。
 //   于是代码改了、baseline 自动收敛了，debt.mdc 里的数字却永远停在生成那一刻——
-//   air-chat 实测 debt.mdc 写 87，门禁实测 84，差 3 处。
+//   实测 debt.mdc 写 87，门禁实测 84，差 3 处。
 //   这不是小数点问题：**一个会骗人的账本比没有账本更糟**，
 //   因为人和 AI 都会拿它当依据做判断（"还剩 87 处，清理压力不大"）。
 //

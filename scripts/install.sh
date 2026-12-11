@@ -6,9 +6,10 @@
 # v4.5 时期这里写死 "v4.5"，仓库升到 v5.0 后安装脚本仍对外宣称 v4.5。
 #
 # 自有 Skill（本仓库维护，始终安装）：
+#   - sop-mode        — 非平凡工程任务的轻量分流入口
 #   - sop-work        — 通用工作方法（原则 + 剧本），用户级装一次，所有项目共用
 #   - sop-init        — 项目 SOP 初始化（扫描真实代码 → 生成原生 .mdc 规则）
-#   - sop-verify      — 生成项目验证技能（启动/体检/驱动/证据/清理）
+#   - sop-verify      — 按需生成项目级真实行为验证技能
 #   - sop-init-frontend — v4.x 兼容入口（v5.0 起标记为废弃，自动转发到 sop-init）
 #
 # 推荐外部 Skill（按需选择）：
@@ -43,7 +44,7 @@ KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # 实测机制：Git Bash 会把 HOME="C:\Users\xxx" 里的反斜杠吃掉，变成 "C:/Users/xxx"。
 # 这在 POSIX 语义下**不是绝对路径**（不以 / 开头），于是 mkdir -p "$HOME/..." 会在
 # **当前目录**造出 "C:/Users/xxx" 这样的畸形目录树——本仓库就曾留下过
-# C:Usersdianshang/ 这种垃圾。
+# "C:Users<用户名>/" 这种垃圾。
 # 判据不选 HOME 的字面形态（各层环境转换规则不一，靠猜），而是直接验证
 # 「拼出来的目标路径是不是绝对路径」——这才是会不会造垃圾的真正原因。
 if [ -z "${HOME:-}" ]; then
@@ -76,6 +77,7 @@ KIT_VERSION="$(read_kit_version)"
 # 注释里写明各自职责——安装提示从 SELF_SKILLS 自动生成，
 # 不要再在别处手抄一份列表（v4.5 的 UI 面板就漏写了 sop-work / sop-init / sop-verify）。
 SELF_SKILLS=(
+  "sop-mode"
   "sop-work"
   "sop-init"
   "sop-verify"
@@ -94,9 +96,10 @@ REMOVED_SKILLS=(
 # 每个自有 Skill 的一句话说明（bash 3.2 无关联数组，用 case 实现）
 skill_desc() {
   case "$1" in
+    sop-mode)          echo "非平凡工程任务的轻量分流入口" ;;
     sop-work)          echo "通用工作方法（原则 + 剧本），用户级装一次，所有项目共用" ;;
     sop-init)          echo "项目 SOP 初始化（扫描真实代码 → 生成原生 .mdc 规则）" ;;
-    sop-verify)        echo "生成项目验证技能（启动/体检/驱动/证据/清理）" ;;
+    sop-verify)        echo "按需生成项目级真实行为验证技能" ;;
     sop-init-frontend) echo "v4.x 兼容入口（已废弃，自动转发到 sop-init）" ;;
     *)                 echo "" ;;
   esac

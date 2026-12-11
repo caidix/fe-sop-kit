@@ -17,6 +17,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { renderDebtSections } from "./lib/scan-lib.mjs";
+import { resolveKitSource, resolveKitVersion } from "./lib/kit-source.mjs";
 
 const argv = process.argv.slice(2);
 function arg(name, dflt) {
@@ -51,7 +52,7 @@ const collisions = [];
 // 人工铁律被通用初稿挤掉，是最坏的结果。
 //
 // 匹配按「职责位」而非「完全同名」：目录名带 baseline 即视为占用了常驻铁律位
-// （项目常按习惯命名，如 my-baseline / ticket-auction-frontend-baseline）。
+// （项目常按习惯命名，如 my-baseline / <项目名>-baseline）。
 function dirFormOccupies(relPath) {
   if (!relPath.endsWith(".mdc")) return null;
   const base = relPath.slice(0, -".mdc".length);
@@ -316,7 +317,7 @@ debtLines.push("");
 
 // 数字区块由 scan-lib 统一渲染——与 sop-check --refresh 用的是同一个函数。
 // 早期版本两边各写一遍，导致 debt.mdc 与 baseline.json 永久不同步
-// （air-chat 实测：debt.mdc 写 87，基线/门禁实测 84）。
+// （实测：debt.mdc 写 87，基线/门禁实测 84）。
 // 一份输入必然一份输出，两处不可能再分叉。
 const debtNumbers = renderDebtSections({
   styleColorCount: scan.debt.styleColorCount,
@@ -390,11 +391,18 @@ const entry = [];
 // 必须有：升级检测靠比对这里的 commit 与远端 commit。
 // 只在 CODEBUDDY.md 一处记录是不够的——v4.x 时期只在 AGENTS.md 记录，
 // 导致后来改了 sop.config.json 的 commit 时检测漏报（漏报比误报危险）。
-const kitRepo = (readJSON(join(cwd, "sop.config.json"))?.kit?.repo) || "https://github.com/caidix/fe-sop-kit";
-const kitCommit = process.env.SOP_KIT_COMMIT || "unknown";
+//
+// ⚠️ 早期这里只读 process.env.SOP_KIT_COMMIT，而全仓没有任何脚本设置该变量，
+// 于是生成的项目永远写 "unknown"，门禁的「kit commit 记录无效」告警常驻，
+// 「比对远端 commit 判断是否有新版本」从未真正工作过。
+// 现在统一走 kit-source.mjs：环境变量 → kit-source.json（install.sh 写入）→ git。
+const kitSource = resolveKitSource();
+const kitVersion = resolveKitVersion() || "unknown";
+const kitRepo = (readJSON(join(cwd, "sop.config.json"))?.kit?.repo) || kitSource.repo;
+const kitCommit = kitSource.commit;
 entry.push(`<!-- SOP-KIT-REPO: ${kitRepo} -->`);
 entry.push(`<!-- SOP-KIT-COMMIT: ${kitCommit} -->`);
-entry.push("<!-- SOP-VERSION: 5.0 -->");
+entry.push(`<!-- SOP-VERSION: ${kitVersion} -->`);
 entry.push("");
 entry.push("# 项目指引");
 entry.push("");
@@ -408,7 +416,7 @@ entry.push("| `.codebuddy/rules/baseline.mdc` | 常驻 | 铁律：色值真源�
 entry.push("| `.codebuddy/rules/stack.mdc` | 按需 | 技术栈、目录归属、代码风格 |");
 entry.push("| `.codebuddy/rules/debt.mdc` | 按需 | 存量债基线、强制层与 CI 现状 |");
 entry.push("");
-entry.push("**先读 baseline。** 另外两个由 harness 在需要时自动加载。");
+entry.push("**先读 baseline。** 其余由 harness 在需要时自动加载。");
 entry.push("");
 entry.push("## 常用命令");
 entry.push("");
@@ -443,15 +451,27 @@ if (existsSync(cfgPath)) {
     // 但 kit 溯源必须补齐：v4.x 的漏报缺陷就出在这里
     try {
       const cur = readJSON(cfgPath) || {};
-      cur.kit = { ...(cur.kit || {}), repo: cur.kit?.repo || kitRepo, branch: cur.kit?.branch || "master", commit: cur.kit?.commit || kitCommit };
+      const prevCommit = cur.kit?.commit;
+      cur.kit = { ...(cur.kit || {}), repo: cur.kit?.repo || kitRepo, branch: cur.kit?.branch || "master", commit: prevCommit || kitCommit };
+      // 修复历史遗留的无效 commit：早期版本只读一个从未被设置的环境变量，
+      // 生成的项目全部写着 "unknown"。`cur.kit?.commit || kitCommit` 救不了它——
+      // "unknown" 是 truthy，会被当成「项目自己填的值」永久保留。
+      // 判据用「是不是 sha」而不是「是否为空」，才能把这类占位值换掉。
+      if (!/^[0-9a-f]{7,40}$/i.test(String(cur.kit.commit || "")) && /^[0-9a-f]{7,40}$/i.test(kitCommit)) {
+        cur.kit.commit = kitCommit;
+      }
       if (!cur.budgets) cur.budgets = { entryMaxChars: 3000, ruleMaxChars: 4000, rulesTotalMaxChars: 12000 };
       writeFileSync(cfgPath, JSON.stringify(cur, null, 2) + "\n", "utf8");
     } catch {}
   }
 } else {
   const cfg = {
-    $schema: "https://fe-sop-kit.dev/schema/sop.config.json",
-    version: "5.0",
+    // 不写 $schema：曾指向 https://fe-sop-kit.dev/schema/sop.config.json，
+    // 但该域名不存在（nslookup 返回 Non-existent domain），仓库里也没有 schema 文件。
+    // 留着一个解析不了的 $schema，编辑器会常驻报「无法加载 schema」，
+    // 让人以为是配置写错了——假引用比没有引用更糟。
+    // 将来真要提供 schema，应先在仓库里落文件，再用可解析的路径引用。
+    version: kitVersion,
     kit: {
       repo: kitRepo,
       branch: "master",

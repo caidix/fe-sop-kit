@@ -1,9 +1,9 @@
 ---
 name: sop-init-frontend
-description: 【已废弃 → 请用 sop-init】v4.x 的旧入口，为兼容保留。功能已迁移到 sop-init（更轻量、更准：脚本扫描真实代码代替 AI 填占位符）。触发词：初始化 SOP、sop-init-frontend。
+description: 【已废弃 → 请用 sop-init】v4.x 的旧入口，仅为兼容保留。功能已迁移到 sop-init（更轻量、更准：脚本扫描真实代码代替 AI 填占位符）。触发词：sop-init-frontend、v4 旧入口。通用请求一律走 sop-init，不要用本 Skill 承接。
 ---
 
-<!-- SOP-VERSION: 5.0 -->
+<!-- SOP-VERSION: 5.1 -->
 
 # sop-init-frontend（已废弃）
 

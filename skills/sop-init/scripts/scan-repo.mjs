@@ -23,9 +23,7 @@ const cwd = process.cwd();
 const argv = process.argv.slice(2);
 const jsonOnly = argv.includes("--json");
 const outIdx = argv.indexOf("--out");
-const outPath = outIdx >= 0 ? argv[idxOf(outIdx) + 1] : join(cwd, ".sop", "scan.json");
-
-function idxOf(i) { return i; }
+const outPath = outIdx >= 0 ? argv[outIdx + 1] : join(cwd, ".sop", "scan.json");
 
 const SKIP_DIRS = new Set([
   "node_modules", ".git", "dist", "build", "out", ".next", ".nuxt", ".turbo",
@@ -42,7 +40,7 @@ const facts = {
   meta: {
     scannedAt: new Date().toISOString(),
     tool: "scan-repo.mjs",
-    version: "5.0",
+    version: "5.1",
     root: cwd,
   },
   package: {},

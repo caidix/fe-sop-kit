@@ -3,7 +3,7 @@ name: sop-work
 description: 前端开发的通用工作方法库——原则（principles）与剧本（playbooks），用户级安装一次，所有项目共用。当任务需要判断"该怎么做"（而非"这个项目有什么规矩"）时使用。触发词：sop-work、以什么姿势做、怎么排查、怎么做重构、怎么验证。也可作为其他 Skill 的引用源。
 ---
 
-<!-- SOP-VERSION: 5.0 -->
+<!-- SOP-VERSION: 5.1 -->
 
 # sop-work — 通用工作方法
 
@@ -26,12 +26,13 @@ description: 前端开发的通用工作方法库——原则（principles）与
 
 原则是**判断依据**，不是步骤。它回答"在这类任务里该倾向什么"。
 
-读取规则：**先看下面的索引判断哪条适用，只读那一条的文件**。不要一次性全读——那是把省下来的上下文又还回去。
+读取规则：**先看下面的索引，按当前决策需要读取适用原则的文件，不规定条数**。没有适用项就不额外加载；不要一次性全读——那是把省下来的上下文又还回去。
 
 索引（点 principle 名 → 读对应文件）：
 
 | 原则 | 触发时机 |
 |------|----------|
+| [attack-the-premise](principles/attack-the-premise.md) | 需求膨胀、验收标准矛盾；或指标改善却没有实际收益 |
 | [encode-lessons-in-structure](principles/encode-lessons-in-structure.md) | 你发现自己在**第二次**写同一条提醒 |
 | [minimize-reader-load](principles/minimize-reader-load.md) | 代码难读、层次多、隐藏状态多 |
 | [prove-it-works](principles/prove-it-works.md) | 准备说"做完了"之前 |
@@ -61,6 +62,10 @@ description: 前端开发的通用工作方法库——原则（principles）与
 | [verify](playbooks/verify.md) | 交付前自证 |
 | [investigate](playbooks/investigate.md) | 只读问题："X 怎么工作的" |
 | [visual-parity](playbooks/visual-parity.md) | 像素级还原另一个实现 |
+| [multi-phase](playbooks/multi-phase.md) | 跨模块/阶段且存在依赖的任务 |
+| [review](playbooks/review.md) | 只读评审已有 diff、分支或 PR |
+| [shipping](playbooks/shipping.md) | 交付前核验，不代替授权执行外部动作 |
+| [session-pickup](playbooks/session-pickup.md) | 接续未完成任务并核实当前现场 |
 
 ### 参考（references）——按需查，非触发即读
 
@@ -70,6 +75,7 @@ description: 前端开发的通用工作方法库——原则（principles）与
 |------|-----------|
 | [prompting](references/prompting.md) | 要把需求/委托说清楚；或要给 AI 一句精确转向的指令 |
 | [worker](references/worker.md) | **要启动子代理之前**——子代理是独立上下文，不继承本 Skill 的规则 |
+| [eval](references/eval.md) | 要改规则、提示词、剧本这层东西，想判断改完是不是真的更好 |
 
 > **启动子代理时必须先读 [worker](references/worker.md)**，并按它的要求把自身绝对路径写进 kickoff 第一行：
 > `Read <worker.md 的绝对路径>`。没有这一句，子代理就不知道任务边界、完成标准和报告格式。
@@ -78,9 +84,11 @@ description: 前端开发的通用工作方法库——原则（principles）与
 
 ## 自主性
 
-**直接做**——可逆的操作不要问。重构、跑测试、改代码、提交本地分支。
+**直接做**——目标和验收已明确、影响可逆时，不要为常规步骤等确认。重构、跑测试、改代码、提交本地分支。
 
-**必须先停**——不可逆或有外部影响：推送到共享分支、部署、删数据、发消息给客户。
+**先澄清**——重要业务含义、用户偏好或授权范围无法从仓库和证据中确定，且不同答案会改变行为或交付时，不要猜。
+
+**必须先停**——不可逆或有外部影响：推送到共享分支、部署、删数据、发消息给客户。除非用户已明确授权该项动作，否则先确认。
 
 **被问到方案时给判断，不要给附和。** 说"这个不值得做"、"我建议换一种"，比说"好的"有用。推荐是判断，不是确认。
 

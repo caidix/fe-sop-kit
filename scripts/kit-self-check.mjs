@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ==============================================================================
-// kit-self-check.mjs — fe-sop-kit 仓库自检（v5.0）
+// kit-self-check.mjs — fe-sop-kit 仓库自检（v5.1）
 //
 // 在「kit 仓库根目录」运行。零依赖，仅需 Node。
 //   node scripts/kit-self-check.mjs
@@ -16,12 +16,12 @@
 // ==============================================================================
 
 import { readFileSync, existsSync, readdirSync, statSync, mkdirSync, writeFileSync, rmSync, cpSync } from "node:fs";
-import { join, relative, basename } from "node:path";
+import { join, relative, basename, extname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 
-const KIT_VERSION = "5.0";
+const KIT_VERSION = "5.1";
 const kitDir = process.cwd();
 const fails = [];
 const warns = [];
@@ -40,6 +40,19 @@ function walk(dir, acc = []) {
   }
   return acc;
 }
+// 沙箱清理统一走 rmrf：Windows 上刚退出的子进程、杀毒扫描会让目录短暂被占用，
+// 直接 rmSync 会偶发 EBUSY——把环境噪音变成一次「自检崩溃」，而崩溃信息里
+// 没有任何一条断言，看起来就像代码坏了。重试几次即可，不改变语义。
+function rmrf(p) {
+  try {
+    rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (e) {
+    // 残留一个临时目录无害；让清理失败掀翻整场自检才有害——
+    // 那样本次所有断言结果都看不到了。
+    warn(`临时目录清理失败（可忽略）：${basename(p)} — ${e.code || e.message}`);
+  }
+}
+
 function run(cmd, args, opts = {}) {
   return spawnSync(cmd, args, { encoding: "utf8", timeout: 120000, windowsHide: true, ...opts });
 }
@@ -48,7 +61,7 @@ function run(cmd, args, opts = {}) {
 // 造一个最小但真实的 React 项目：有 package.json、有 src、有色值违规、有 token 定义。
 const sandbox = join(tmpdir(), `sop-kit-selftest-${process.pid}`);
 function buildSandbox() {
-  rmSync(sandbox, { recursive: true, force: true });
+  rmrf(sandbox);
   mkdirSync(join(sandbox, "src", "components"), { recursive: true });
   mkdirSync(join(sandbox, "src", "styles"), { recursive: true });
   writeFileSync(join(sandbox, "package.json"), JSON.stringify({
@@ -141,13 +154,94 @@ buildSandbox();
       if (uses <= 1) fail(`${rel} 声明了未使用的顶层函数 ${name}`);
       else ok();
     }
+
+    // 0.5 不得有恒等函数（参数原样返回）
+    //     实测：scan-repo.mjs 曾有 function idxOf(i) { return i; }，
+    //     调用处写成 argv[idxOf(outIdx) + 1]——读者要多绕一层才发现它什么也没做。
+    //     0.4 抓不到：它「被使用」了，uses > 1。这正是只查「未使用」会漏掉的一类噪音。
+    const identityRes = [
+      /(?:^|\n)\s*(?:export\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*return\s+\2\s*;?\s*\}/g,
+      // 箭头形态必须锚定到语句结尾：`(p) => p.replace(...)` 的开头也是「=> p」，
+      // 不锚定就会把任何以参数打头的箭头函数都判成恒等函数（实测误伤过 norm）。
+      /(?:^|\n)\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*\2\s*;?[ \t]*(?:\/\/[^\r\n]*)?(?:\r?\n|$)/g,
+    ];
+    let identityHits = 0;
+    for (const re of identityRes) {
+      let im2;
+      while ((im2 = re.exec(src))) {
+        identityHits++;
+        fail(`${rel} 声明了恒等函数 ${im2[1]}（原样返回参数）——只增加阅读负担，没有任何行为`);
+      }
+    }
+    if (!identityHits) ok();
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0.6 私有信息卫生：不得出现只有作者知道的私有上下文
+// ═══════════════════════════════════════════════════════════════════════════
+// 这个 kit 会被安装到陌生人的项目里。文档、注释和**用户可见的报错文案**中
+// 一旦出现私有项目名或真实用户名，读者既无法验证也无从理解：
+//   · 文档里的私有案例 → 别人看到「air-chat 实测 133 处」只会困惑；
+//   · 门禁报错里的私有案例 → 会直接打印在第三方项目的终端里，属于信息外泄。
+// 这类问题不会让任何行为测试失败——脚本照常跑通——所以只能静态扫描。
+//
+// 扫描范围：仓库内所有文本文件，排除
+//   · skills/sop-init-frontend/_archive/（v4 历史快照，不安装、不维护）
+//   · 本文件自身（黑名单字面量就写在这里）
+//   · .workbuddy/、node_modules/、package-lock.json 等非交付物
+//
+// 新增私有词条时把它加到 PRIVATE_TERMS，并同时清理仓库里的既有引用。
+const PRIVATE_TERMS = [
+  { re: /air-chat/i, why: "私有项目名" },
+  { re: /ticket-auction/i, why: "私有项目名" },
+  { re: /dianshang/i, why: "真实用户名" },
+];
+{
+  const SELF = "scripts/kit-self-check.mjs";
+  const textExt = new Set([".md", ".mjs", ".js", ".json", ".sh", ".bat", ".yml", ".yaml", ".template", ".svg"]);
+  const skipDir = new Set(["node_modules", ".git", ".workbuddy", "_archive"]);
+  const privateHits = [];
+  const scanText = (dir) => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (skipDir.has(e.name)) continue;
+        scanText(p);
+      } else if (e.isFile() && textExt.has(extname(e.name))) {
+        const rel = relative(kitDir, p).replace(/\\/g, "/");
+        if (rel === SELF) continue;
+        const src = readText(p) || "";
+        for (const t of PRIVATE_TERMS) {
+          const m = src.match(t.re);
+          if (m) {
+            const line = src.slice(0, m.index).split("\n").length;
+            privateHits.push(`${rel}:${line} 出现${t.why}「${m[0]}」`);
+          }
+        }
+      }
+    }
+  };
+  scanText(kitDir);
+
+  if (privateHits.length) {
+    for (const h of privateHits) fail(`私有信息泄漏：${h}——kit 会装进别人的项目，私有上下文对读者无意义且属于信息外泄。改成中性表述（如「某项目实测」）或删除。`);
+  } else {
+    ok();
+  }
+
+  // 黑名单自身必须非空，否则这条检查会静默失效——「零匹配必须出声」。
+  if (PRIVATE_TERMS.length === 0) fail("PRIVATE_TERMS 为空——私有信息检查已静默失效");
+  else ok();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 1. 结构完整性
 // ═══════════════════════════════════════════════════════════════════════════
 const REQUIRED_DIRS = [
+  "skills/sop-mode",
   "skills/sop-work",
   "skills/sop-work/principles",
   "skills/sop-work/playbooks",
@@ -163,7 +257,12 @@ for (const d of REQUIRED_DIRS) {
 }
 
 const REQUIRED_FILES = [
+  "skills/sop-mode/SKILL.md",
   "skills/sop-work/SKILL.md",
+  "skills/sop-work/playbooks/multi-phase.md",
+  "skills/sop-work/playbooks/review.md",
+  "skills/sop-work/playbooks/shipping.md",
+  "skills/sop-work/playbooks/session-pickup.md",
   "skills/sop-work/references/prompting.md",
   "skills/sop-work/references/worker.md",
   "skills/sop-init/SKILL.md",
@@ -172,9 +271,12 @@ const REQUIRED_FILES = [
   "skills/sop-init/scripts/sop-check.mjs",
   "skills/sop-init/scripts/migrate-v4-to-v5.mjs",
   "skills/sop-init/scripts/lib/scan-lib.mjs",
+  "skills/sop-init/scripts/lib/kit-source.mjs",
   "skills/sop-verify/SKILL.md",
   "templates/hooks/sop-stop-gate.mjs",
   "templates/settings.json.template",
+  "scripts/uninstall.sh",
+  "scripts/uninstall.bat",
 ];
 for (const f of REQUIRED_FILES) {
   if (!existsSync(join(kitDir, f))) fail(`缺少文件：${f}`);
@@ -182,9 +284,75 @@ for (const f of REQUIRED_FILES) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 1b. 入库完整性：磁盘上存在的东西，必须真的在 git 里
+//
+// 为什么这条必须存在：
+//   自检读的是**工作树**，而别人拿到的是**提交**。两者可以完全不同，
+//   而工作树不会告诉你差在哪——它照样跑得通、照样全绿。
+//
+//   真实教训：gen-rules.mjs 已经 import 了 ./lib/kit-source.mjs，
+//   install.sh 与 CI 都在断言 skills/sop-mode 装得上，但这两个文件当时
+//   都只存在于工作树、从未入库。此时 `git add -u && git commit` 会产出一个
+//   **坏的仓库**：任何项目初始化都会 ERR_MODULE_NOT_FOUND，CI 直接红。
+//   而在提交之前，本地自检一路绿灯——它压根不知道有文件没入库。
+//
+//   「检查不被自动执行等于没有检查」的仓库版本是：
+//   **文件不入库等于没交付，而没有任何检查在看这件事。**
+//
+// 两条判据：
+//   (a) 必需文件/目录下的每个文件必须在 `git ls-files` 里——
+//       抓「被 .gitignore 忽略」的情况（它既不在 ls-files 里，
+//       也不在 --others 里，只查未跟踪文件会漏掉）。
+//   (b) 全仓不得有未入库文件（`--others --exclude-standard`）——
+//       抓「新建了但忘了 git add」的情况。这类文件在 `git add -u` /
+//       `commit -a` 时会被静默跳过，于是「测过的」和「提交的」不是同一份。
+//
+// 不在 git 工作区时降级为 WARN 而不是 FAIL：从 tarball 解压运行时没有 git，
+// 硬失败会把分发方式变成障碍。但必须出声——静默跳过等于检查不存在。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const inside = run("git", ["rev-parse", "--is-inside-work-tree"], { cwd: kitDir });
+  if (inside.status !== 0 || (inside.stdout || "").trim() !== "true") {
+    warn("当前目录不是 git 工作区——无法验证入库完整性（从 tarball 解压运行时可忽略）");
+  } else {
+    const norm = (p) => p.replace(/\\/g, "/");
+    const gitList = (args) =>
+      (run("git", ["ls-files", ...args, "-z"], { cwd: kitDir, maxBuffer: 1 << 28 }).stdout || "")
+        .split("\0").filter(Boolean).map(norm);
+
+    const tracked = new Set(gitList([]));
+    if (tracked.size === 0) {
+      fail("git ls-files 返回空——入库完整性检查无法进行（仓库为空或 git 异常）");
+    } else {
+      ok();
+
+      // (a)+(b) 合成一张表：同一个文件只报一次，并说清是「没 git add」还是「被忽略」。
+      //   分开报会让同一个文件出现两条 FAIL——噪音翻倍，却没多给任何信息。
+      const untracked = new Set(gitList(["--others", "--exclude-standard"]));
+      const mustTrack = new Set([
+        ...REQUIRED_FILES,
+        ...REQUIRED_DIRS.flatMap((d) => walk(join(kitDir, d)).map((p) => norm(relative(kitDir, p)))),
+      ]);
+      const problems = new Map();
+      for (const p of mustTrack) {
+        if (!tracked.has(p)) problems.set(p, untracked.has(p) ? "新建了但没 git add" : "被 .gitignore 忽略");
+      }
+      for (const p of untracked) {
+        if (!problems.has(p)) problems.set(p, "新建了但没 git add");
+      }
+      for (const [p, why] of problems) {
+        fail(`${p} 未入库（${why}）——git add -u / commit -a 会静默跳过它，提交出的仓库与自检测的不是同一份；请 git add，若是本地草稿请加进 .gitignore`);
+      }
+      if (!problems.size) ok();
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 2. 版本声明一致
 // ═══════════════════════════════════════════════════════════════════════════
 const versionSources = [
+  { file: "skills/sop-mode/SKILL.md", re: /SOP-VERSION:\s*([\d.]+)/ },
   { file: "skills/sop-init/SKILL.md", re: /SOP-VERSION:\s*([\d.]+)/ },
   { file: "skills/sop-work/SKILL.md", re: /SOP-VERSION:\s*([\d.]+)/ },
   { file: "skills/sop-verify/SKILL.md", re: /SOP-VERSION:\s*([\d.]+)/ },
@@ -199,7 +367,14 @@ for (const v of versionSources) {
   else ok();
 }
 
-// install.sh 不再硬编码版本号（v4.5 写死 "v4.5"，仓库升到 v5.0 后仍对外宣称 v4.5）。
+const expectedPackageVersion = `${KIT_VERSION}.0`;
+for (const file of ["package.json", "package-lock.json"]) {
+  const pkg = readJSON(join(kitDir, file));
+  if (pkg.version !== expectedPackageVersion) fail(`${file} 版本为 ${pkg.version}，应为 ${expectedPackageVersion}`);
+  else ok();
+}
+
+// install.sh 不再硬编码版本号（v4.5 写死版本，仓库升级后仍对外宣称旧版本）。
 // 改为运行时从 SOP-VERSION 派生——所以这里断言的是「没有硬编码」，而不是「硬编码且正确」。
 {
   const sh = readText(join(kitDir, "scripts/install.sh")) || "";
@@ -246,7 +421,7 @@ const skillDirs = readdirSync(join(kitDir, "skills")).filter((d) =>
 // 3.2 真跑一遍安装
 const installSandbox = join(tmpdir(), `sop-kit-install-test-${process.pid}`);
 {
-  rmSync(installSandbox, { recursive: true, force: true });
+  rmrf(installSandbox);
   mkdirSync(join(installSandbox, ".workbuddy", "skills"), { recursive: true });
 
   // 预置两个「应该被清掉」的残留：
@@ -293,7 +468,7 @@ const installSandbox = join(tmpdir(), `sop-kit-install-test-${process.pid}`);
     fail("_archive 被装进了用户级目录——v4 历史归档（含废弃模板）会干扰 AI");
   } else ok();
 
-  // 对外显示的版本必须是真的（v4.5 曾印 "v4.5" 而仓库已是 v5.0）
+  // 对外显示的版本必须与当前 KIT_VERSION 一致（防止版本漂移）
   if (!out.includes(`fe-sop-kit v${KIT_VERSION}`)) {
     fail(`install.sh 输出未显示正确版本 v${KIT_VERSION}：${out.slice(0, 200)}`);
   } else ok();
@@ -306,22 +481,22 @@ const installSandbox = join(tmpdir(), `sop-kit-install-test-${process.pid}`);
     else ok();
   }
 
-  rmSync(installSandbox, { recursive: true, force: true });
+  rmrf(installSandbox);
 }
 
 // 3.3 畸形 HOME 必须被拒绝。
 //     实测事故：HOME 若是盘符形态（含被吃掉反斜杠的 C:\Users\xxx → C:/Users/xxx），
 //     mkdir -p "$HOME/..." 会在**当前目录**造出畸形目录树——本仓库就曾留下过
-//     C:Usersdianshang/ 这种垃圾。守卫必须让它明确报错退出。
+//     "C:Users<用户名>/" 这种垃圾。守卫必须让它明确报错退出。
 //     注意：MSYS 只在**进程启动时**转换 env 里的盘符路径，所以从 Node 传 env
 //     会先被转成 /c/... 而绕过守卫。真实用户从终端跑 bash 时 HOME 是原样的，
 //     因此这里必须用 bash 包一层来设置 HOME，才能复现真实路径。
 {
   const junkSandbox = join(tmpdir(), `sop-kit-badhome-${process.pid}`);
-  rmSync(junkSandbox, { recursive: true, force: true });
+  rmrf(junkSandbox);
   mkdirSync(junkSandbox, { recursive: true });
-  // 盘符形态 HOME：这正是产出 C:Usersdianshang/ 垃圾的那一类
-  const badHome = "C:Usersdianshang";
+  // 盘符形态 HOME：这正是产出 "C:Users<用户名>/" 垃圾的那一类
+  const badHome = "C:Userssomeone";
   const shPath = join(kitDir, "scripts/install.sh").replace(/\\/g, "/");
   const res = run("bash", ["-c", `HOME='${badHome}' bash '${shPath}' workbuddy <<< 4`], {
     cwd: junkSandbox,
@@ -341,7 +516,132 @@ const installSandbox = join(tmpdir(), `sop-kit-install-test-${process.pid}`);
     fail(`畸形 HOME 在当前目录留下了垃圾：${junk.join("、")}`);
   } else ok();
 
-  rmSync(junkSandbox, { recursive: true, force: true });
+  rmrf(junkSandbox);
+}
+
+// 3.4 卸载器：必须只删 kit 自己的东西，且删之前必须让人看见。
+//     卸载脚本是本仓库里唯一一个会 rm -rf 用户目录的脚本，所以它的每条约束
+//     都要有行为测试——清单写对了不等于删对了：
+//       · 清单必须与 install.sh 的 SELF_SKILLS 一致（漏了留残留，多了误删别人）
+//       · --dry-run 必须零副作用
+//       · 非交互且无 --yes 必须拒绝（CI 里静默删除是最典型的失败方式）
+//       · 只删白名单内的目录，第三方 Skill 与 skills 根目录必须原样保留
+//       · 畸形 HOME 必须被拒绝——否则 rm -rf 会作用在相对路径上
+{
+  const unSh = readText(join(kitDir, "scripts/uninstall.sh")) || "";
+  const unShPath = join(kitDir, "scripts/uninstall.sh");
+
+  if (!unSh) {
+    fail("缺少 scripts/uninstall.sh");
+  } else {
+    const instList = (() => {
+      const m = installSh.match(/SELF_SKILLS=\(([\s\S]*?)\)/);
+      return m ? [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]) : [];
+    })();
+    const unMatch = unSh.match(/UNINSTALL_SKILLS=\(([\s\S]*?)\)/);
+    if (!unMatch) {
+      fail("uninstall.sh 缺少 UNINSTALL_SKILLS 列表");
+    } else {
+      const unList = [...unMatch[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+      for (const s of instList) {
+        if (!unList.includes(s)) fail(`uninstall.sh 漏了 install.sh 会装的 ${s}——卸载会留下残留 Skill，AI 仍会读到`);
+        else ok();
+      }
+      for (const s of unList) {
+        if (!instList.includes(s)) fail(`uninstall.sh 收录了 install.sh 不会装的 ${s}——会误删别人的 Skill`);
+        else ok();
+      }
+    }
+    // LEGACY_SKILLS 只能装 kit 已经不再安装的名字：与现役清单重叠会重复删除
+    const legacyMatch = unSh.match(/LEGACY_SKILLS=\(([\s\S]*?)\)/);
+    if (!legacyMatch) {
+      fail("uninstall.sh 缺少 LEGACY_SKILLS 列表——kit 已移除 Skill 的残留无人清理");
+    } else {
+      const legacyList = [...legacyMatch[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+      for (const s of legacyList) {
+        if (instList.includes(s)) fail(`uninstall.sh 的 LEGACY_SKILLS 含现役 Skill ${s}——与 UNINSTALL_SKILLS 重复`);
+        else ok();
+      }
+    }
+
+    // 不重复跑 install.sh：3.2 已经证明「装得上」，这里只需要一个「已安装」的状态。
+    // 手工造最小目录（每个 Skill 一个 SKILL.md），而不是真装一遍——
+    // 真装会连带复制并删除 _archive（几十个文件），既让本测试的删除量翻倍，
+    // 又把「装得上」这件事重复验证了一遍。
+    const unSandbox = join(tmpdir(), `sop-kit-uninstall-test-${process.pid}`);
+    rmrf(unSandbox);
+    const unRoot = join(unSandbox, ".workbuddy", "skills");
+    mkdirSync(unRoot, { recursive: true });
+    const unEnv = { ...process.env, HOME: unSandbox, USERPROFILE: unSandbox };
+
+    // ui-skill-router 是 kit 已移除、但可能残留在用户级目录里的旧 Skill
+    const fakeSkills = [...skillDirs, "ui-skill-router"];
+    for (const d of fakeSkills) {
+      mkdirSync(join(unRoot, d), { recursive: true });
+      writeFileSync(join(unRoot, d, "SKILL.md"), `---\nname: ${d}\n---\n`, "utf8");
+    }
+    // 与 kit 无关的第三方 Skill：卸载后必须原样保留
+    mkdirSync(join(unRoot, "react-best-practices"), { recursive: true });
+    writeFileSync(join(unRoot, "react-best-practices", "SKILL.md"), "third-party\n", "utf8");
+
+    const allPresent = () => fakeSkills.every((d) => existsSync(join(unRoot, d)));
+
+    // (a) --dry-run 必须零副作用
+    const dry = run("bash", [unShPath, "workbuddy", "--dry-run"], { cwd: kitDir, env: unEnv });
+    if (dry.status !== 0) {
+      fail(`uninstall.sh --dry-run 退出码 ${dry.status}：${((dry.stdout || "") + (dry.stderr || "")).slice(0, 300)}`);
+    } else ok();
+    if (!allPresent()) fail("uninstall.sh --dry-run 删除了 Skill——预览必须零副作用");
+    else ok();
+
+    // (b) 非交互且未加 --yes 必须拒绝
+    const noYes = run("bash", [unShPath, "workbuddy"], { cwd: kitDir, env: unEnv, input: "" });
+    if (noYes.status === 0) {
+      fail("uninstall.sh 在非交互且未加 --yes 时仍然执行——CI 里会静默删掉用户级目录");
+    } else ok();
+    if (!allPresent()) fail("uninstall.sh 在未经确认的情况下删除了 Skill");
+    else ok();
+
+    // (c) --yes 真删，且只删 kit 自己的
+    const del = run("bash", [unShPath, "workbuddy", "--yes"], { cwd: kitDir, env: unEnv });
+    if (del.status !== 0) {
+      fail(`uninstall.sh --yes 退出码 ${del.status}：${((del.stdout || "") + (del.stderr || "")).slice(0, 300)}`);
+    } else ok();
+    for (const d of fakeSkills) {
+      if (existsSync(join(unRoot, d))) fail(`卸载后 ${d} 仍存在——残留的废弃 Skill 会被 AI 读到`);
+      else ok();
+    }
+    if (!existsSync(join(unRoot, "react-best-practices", "SKILL.md"))) {
+      fail("uninstall.sh 误删了第三方 Skill react-best-practices");
+    } else ok();
+    if (!existsSync(unRoot)) fail("uninstall.sh 删掉了 skills 根目录——会连带影响其他 Skill");
+    else ok();
+
+    // (d) 幂等：重复卸载应当无事可做且退出码为 0
+    const again = run("bash", [unShPath, "workbuddy", "--yes"], { cwd: kitDir, env: unEnv });
+    if (again.status !== 0) fail("重复卸载未以 0 退出——脚本不幂等，接进 CI 会红");
+    else ok();
+
+    rmrf(unSandbox);
+
+    // (e) 畸形 HOME 必须被拒绝：否则 rm -rf "$HOME/..." 会作用在相对路径上
+    const badHomeSandbox = join(tmpdir(), `sop-kit-uninstall-badhome-${process.pid}`);
+    rmrf(badHomeSandbox);
+    mkdirSync(badHomeSandbox, { recursive: true });
+    const unBadHome = "C:Userssomeone";
+    const unShPosix = unShPath.replace(/\\/g, "/");
+    const badRes = run("bash", ["-c", `HOME='${unBadHome}' bash '${unShPosix}' workbuddy --yes`], { cwd: badHomeSandbox });
+    const badOut = (badRes.stdout || "") + (badRes.stderr || "");
+    if (badRes.status === 0) {
+      fail("uninstall.sh 接受了畸形 HOME 并继续——rm -rf 会作用在相对路径上，可能删掉当前目录下的同名目录");
+    } else ok();
+    if (!/HOME/.test(badOut)) fail("卸载器对畸形 HOME 的报错未提及 HOME，用户不知道该改什么");
+    else ok();
+    const unJunk = readdirSync(badHomeSandbox);
+    if (unJunk.length) fail(`畸形 HOME 下卸载器在当前目录留下了：${unJunk.join("、")}`);
+    else ok();
+    rmrf(badHomeSandbox);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -409,6 +709,16 @@ if (genRes.status !== 0) {
     else ok();
     if (/\{{[A-Z0-9_]+\}\}/.test(entry)) fail("CODEBUDDY.md 含未填占位符");
     else ok();
+
+    // 溯源必须是真的 sha，不能是 "unknown"。
+    // 早期 gen-rules 只读一个从未被任何脚本设置的环境变量，生成的项目永远写
+    // "unknown"——门禁的「kit commit 记录无效」告警常驻，升级检测从未工作过。
+    const commit = (entry.match(/SOP-KIT-COMMIT:\s*(\S+)/) || [])[1] || "";
+    if (!/^[0-9a-f]{7,40}$/i.test(commit)) {
+      fail(`CODEBUDDY.md 的 SOP-KIT-COMMIT 不是有效 sha（得到 "${commit}"）——升级检测会失效`);
+    } else ok();
+    if (!/SOP-VERSION:\s*[\d.]+/.test(entry)) fail("CODEBUDDY.md 缺少有效的 SOP-VERSION");
+    else ok();
   }
 
   for (const r of ["baseline.mdc", "stack.mdc", "debt.mdc"]) {
@@ -421,6 +731,25 @@ if (genRes.status !== 0) {
     else if (t.length > 4000) fail(`${r} 体量 ${t.length} 超预算 4000`);
     else ok();
   }
+
+  // 生成的配置不得引用不存在的 schema。
+  // 曾写入 https://fe-sop-kit.dev/schema/sop.config.json，而该域名不存在
+  // （nslookup 返回 Non-existent domain），仓库里也没有 schema 文件——
+  // 编辑器会常驻报「无法加载 schema」，让人以为是配置写错了。
+  const cfg = readJSON(join(sandbox, "sop.config.json"));
+  if (cfg && Object.prototype.hasOwnProperty.call(cfg, "$schema")) {
+    fail(`sop.config.json 仍带 $schema（${cfg.$schema}）——引用不存在的地址比不引用更糟`);
+  } else ok();
+}
+
+// 样本项目必须关掉远端检测：溯源修好之后 commit 成了真 sha，
+// sop-check 会拿它去跑 `git ls-remote`。自检不该依赖网络——
+// 断网时测试会变慢甚至超时，那是把环境问题伪装成代码缺陷。
+{
+  const cfgPath = join(sandbox, "sop.config.json");
+  const cfg = readJSON(cfgPath) || {};
+  cfg.kit = { ...(cfg.kit || {}), checkRemote: false };
+  writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -461,7 +790,7 @@ if (checkRes.status === null) {
 // 被测试污染的 baseline.mdc 依然带占位符。
 // 正确做法：把整个 rules 目录删掉再重新生成。
 function resetRules() {
-  rmSync(join(sandbox, ".codebuddy", "rules"), { recursive: true, force: true });
+  rmrf(join(sandbox, ".codebuddy", "rules"));
   const r = run(process.execPath, [gen, "--out", sandbox], { cwd: sandbox });
   if (r.status !== 0) fail(`resetRules 重新生成规则失败：${(r.stderr || r.stdout || "").slice(0, 200)}`);
 }
@@ -526,13 +855,13 @@ if (hookRes2.stdout.trim()) {
 
 // 7c. 门禁脚本不存在 → 必须放行（不能卡死 agent）
 const emptyDir = join(tmpdir(), `sop-kit-nohook-${process.pid}`);
-rmSync(emptyDir, { recursive: true, force: true });
+rmrf(emptyDir);
 mkdirSync(emptyDir, { recursive: true });
 const hookRes3 = run(process.execPath, [hook], { cwd: emptyDir, env: { ...process.env, CODEBUDDY_PROJECT_DIR: emptyDir }, input: hookInput({}) });
 if (hookRes3.status !== 0) {
   fail(`Stop hook 在门禁缺失时异常退出（status=${hookRes3.status}）——会卡死 agent`);
 } else ok();
-rmSync(emptyDir, { recursive: true, force: true });
+rmrf(emptyDir);
 
 // 7d. 上一轮已拦过（stop_hook_active=true）→ 必须放行，避免 agent 被永久困住
 writeFileSync(join(sandbox, ".codebuddy", "rules", "baseline.mdc"),
@@ -688,7 +1017,7 @@ resetRules();
 // v5.0 的缺陷：gen-rules 从 scan.json 渲染 debt.mdc（一次性快照），
 // sop-check --refresh 只更新 baseline.json，从不回头改 debt.mdc。
 // 于是代码改了、基线自动收敛了，账本却永远停在生成那一刻。
-// air-chat 实测账本写 87 处 console，门禁实测 84 处。
+// 实测账本写 87 处 console，门禁实测 84 处。
 //
 // 为什么必须 FAIL：会骗人的账本比没有账本更糟——
 // 人和 AI 都拿它当判断依据（"还剩 87 处，清理压力不大"），而它已经不准了。
@@ -914,7 +1243,7 @@ resetRules();
 // ═══════════════════════════════════════════════════════════════════════════
 {
   const giDir = join(tmpdir(), `sop-kit-gitignore-${process.pid}`);
-  rmSync(giDir, { recursive: true, force: true });
+  rmrf(giDir);
   mkdirSync(join(giDir, "src", "styles"), { recursive: true });
   mkdirSync(join(giDir, ".codebuddy", "rules"), { recursive: true });
   mkdirSync(join(giDir, "scripts", "lib"), { recursive: true });
@@ -945,7 +1274,7 @@ resetRules();
   } else ok();
 
   // 场景 C：基线文件**存在**但被忽略 → 仍必须 FAIL。
-  // 这是 air-chat 的真实状态：本地一切正常，CI 全新检出才炸。
+  // 这是实测遇到的真实状态：本地一切正常，CI 全新检出才炸。
   // 如果只在「基线缺失」分支里检查，这个缺陷在本地完全看不见。
   writeFileSync(join(giDir, ".gitignore"), ".sop/\n", "utf8");
   mkdirSync(join(giDir, ".sop"), { recursive: true });
@@ -958,7 +1287,7 @@ resetRules();
     fail("基线存在但被 .gitignore 忽略时未判 FAIL——本地看不见、CI 才炸的缺陷");
   }
 
-  rmSync(giDir, { recursive: true, force: true });
+  rmrf(giDir);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -966,7 +1295,7 @@ resetRules();
 // ═══════════════════════════════════════════════════════════════════════════
 {
   const migDir = join(tmpdir(), `sop-kit-mig-${process.pid}`);
-  rmSync(migDir, { recursive: true, force: true });
+  rmrf(migDir);
   mkdirSync(join(migDir, "ai-context", "rules"), { recursive: true });
   writeFileSync(join(migDir, "AGENTS.md"), "# v4 AGENTS\n\nSOP-VERSION: 4.5\n", "utf8");
   writeFileSync(join(migDir, "ai-context", "rules", "frontend.md"), "# v4 frontend 规则\n\n重要内容\n", "utf8");
@@ -1018,7 +1347,77 @@ resetRules();
     fail(`dry-run 改写了已有文件（${changed.slice(0, 5).join("、")}）——dry-run 必须是只读的`);
   } else ok();
 
-  rmSync(migDir, { recursive: true, force: true });
+  rmrf(migDir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 9a-2. v5 项目必须能更新（update 模式）
+//
+// 为什么这条必须存在：
+//   迁移器早期只有「有 v4 才做事」一条路径——检测到 v5 结构就打印
+//   「无需迁移」并 exit(0)。于是**已初始化的项目没有任何 kit 工具可以更新它**，
+//   README 写的「更新 SOP」根本不存在。叠加溯源链路断裂（commit 永远 unknown），
+//   项目既检测不到新版本，也升级不了。
+//
+// 断言三件事：
+//   1. v5 项目跑迁移器不再被「无需迁移」打发，而是真的进入更新
+//   2. 溯源被刷新成真 sha（"unknown" 必须被换掉，而不是被当成项目自填值保留）
+//   3. 人工规则原样保留，脚本稿另存 *.auto.*（更新不能毁掉团队积累）
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const updDir = join(tmpdir(), `sop-kit-update-${process.pid}`);
+  rmrf(updDir);
+  mkdirSync(join(updDir, "src"), { recursive: true });
+  mkdirSync(join(updDir, ".codebuddy", "rules"), { recursive: true });
+  writeFileSync(join(updDir, "package.json"), JSON.stringify({ name: "upd-demo", version: "1.0.0" }), "utf8");
+  writeFileSync(join(updDir, "src", "a.ts"), "export const a = 1;\n", "utf8");
+
+  // 模拟「溯源链路断裂时期生成的项目」：commit 是 unknown，版本是旧值
+  writeFileSync(join(updDir, "CODEBUDDY.md"),
+    "<!-- SOP-KIT-REPO: https://github.com/caidix/fe-sop-kit -->\n<!-- SOP-KIT-COMMIT: unknown -->\n<!-- SOP-VERSION: 5.0 -->\n\n# 项目指引\n\n人工写的入口内容\n", "utf8");
+  writeFileSync(join(updDir, "sop.config.json"),
+    JSON.stringify({ version: "5.0", kit: { repo: "https://github.com/caidix/fe-sop-kit", branch: "master", commit: "unknown", checkRemote: false } }, null, 2), "utf8");
+  writeFileSync(join(updDir, ".codebuddy", "rules", "baseline.mdc"),
+    "---\ndescription: 人工基线\nalwaysApply: true\n---\n# 人工写的铁律\n- 金额只用整数分\n", "utf8");
+
+  const mig = join(kitDir, "skills/sop-init/scripts/migrate-v4-to-v5.mjs");
+  const updRes = run(process.execPath, [mig], {
+    cwd: updDir,
+    env: { ...process.env, SOP_KIT_DIR: kitDir },
+  });
+
+  if (updRes.status !== 0) {
+    fail(`v5 项目更新失败（退出码 ${updRes.status}）：${(updRes.stderr || updRes.stdout || "").slice(0, 300)}`);
+  } else {
+    ok();
+    const out = updRes.stdout || "";
+    if (/无需迁移/.test(out)) {
+      fail("v5 项目仍被「无需迁移」打发——已初始化项目没有升级入口，等于 README 承诺的功能不存在");
+    } else ok();
+
+    // 溯源必须被真正刷新
+    const entry = readText(join(updDir, "CODEBUDDY.md")) || "";
+    const commit = (entry.match(/SOP-KIT-COMMIT:\s*(\S+)/) || [])[1] || "";
+    if (!/^[0-9a-f]{7,40}$/i.test(commit)) {
+      fail(`更新后 SOP-KIT-COMMIT 仍不是有效 sha（得到 "${commit}"）——"unknown" 必须被换掉，不能当成项目自填值保留`);
+    } else ok();
+    if (!/SOP-VERSION:\s*5\.1/.test(entry)) fail("更新后 SOP-VERSION 未刷新到当前 kit 版本");
+    else ok();
+    if (!entry.includes("人工写的入口内容")) fail("更新覆盖了 CODEBUDDY.md 的人工内容");
+    else ok();
+
+    const cfg = readJSON(join(updDir, "sop.config.json")) || {};
+    if (!/^[0-9a-f]{7,40}$/i.test(String(cfg.kit?.commit || ""))) {
+      fail(`更新后 sop.config.json 的 kit.commit 仍无效（得到 "${cfg.kit?.commit}"）`);
+    } else ok();
+
+    // 人工规则必须原样保留
+    const human = readText(join(updDir, ".codebuddy", "rules", "baseline.mdc")) || "";
+    if (!human.includes("金额只用整数分")) fail("更新覆盖了人工规则——团队积累被毁");
+    else ok();
+  }
+
+  rmrf(updDir);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1029,7 +1428,7 @@ resetRules();
 // ═══════════════════════════════════════════════════════════════════════════
 {
   const dirRuleDir = join(tmpdir(), `sop-kit-dirrule-${process.pid}`);
-  rmSync(dirRuleDir, { recursive: true, force: true });
+  rmrf(dirRuleDir);
   mkdirSync(join(dirRuleDir, "src"), { recursive: true });
   mkdirSync(join(dirRuleDir, ".codebuddy", "rules", "my-baseline"), { recursive: true });
   writeFileSync(join(dirRuleDir, "package.json"), JSON.stringify({ name: "dirrule-demo", version: "1.0.0" }), "utf8");
@@ -1067,6 +1466,15 @@ resetRules();
     if (genR.status !== 0) {
       fail(`gen-rules 在目录形式样本上失败：${(genR.stderr || genR.stdout || "").slice(0, 200)}`);
     } else {
+      // 溯源修好后 gen-rules 会写入真实 commit，门禁随之开始跑 git ls-remote。
+      // 自检不该依赖网络：断网会变慢，git 子进程还可能短暂占住临时目录，
+      // 把环境噪音变成一次「自检崩溃」。这里显式关掉远端检测。
+      const dirCfgPath = join(dirRuleDir, "sop.config.json");
+      if (existsSync(dirCfgPath)) {
+        const dirCfg = readJSON(dirCfgPath);
+        dirCfg.kit = { ...(dirCfg.kit || {}), checkRemote: false };
+        writeFileSync(dirCfgPath, JSON.stringify(dirCfg, null, 2) + "\n", "utf8");
+      }
       const humanRule = join(dirRuleDir, ".codebuddy", "rules", "my-baseline", "RULE.mdc");
       const humanText = readText(humanRule) || "";
       if (!humanText.includes("金额只用整数分")) {
@@ -1102,7 +1510,7 @@ resetRules();
     }
   }
 
-  rmSync(dirRuleDir, { recursive: true, force: true });
+  rmrf(dirRuleDir);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1114,7 +1522,7 @@ resetRules();
 //   而 --strict 会把「能力缺失」类（强制层未接入、验证技能缺失、
 //   CI/hook 未接入）也变成阻断。这些是「还没搭建」的一次性工作，
 //   在团队动手之前就红屏 —— 唯一出路是关掉检查，
-//   回到 v4「没人跑检查」。air-chat 实测：--strict 退出码 1，流水线永远红。
+//   回到 v4「没人跑检查」。实测：--strict 退出码 1，流水线永远红。
 //
 //   所以「CI 该用什么命令」不是文档措辞问题，是会导致检查被关掉的结构问题。
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1151,6 +1559,12 @@ resetRules();
   else ok();
 
   if (playbooks.length < 4) fail(`剧本数量 ${playbooks.length} < 4`);
+  else ok();
+
+  const readme = readText(join(kitDir, "README.md")) || "";
+  if (!readme.includes(`${rules.length} 条原则`)) fail(`README 原则数与实际不一致（实际 ${rules.length}）`);
+  else ok();
+  if (!readme.includes(`${playbooks.length} 个剧本`)) fail(`README 剧本数与实际不一致（实际 ${playbooks.length}）`);
   else ok();
 
   for (const p of rules) {
@@ -1195,8 +1609,49 @@ resetRules();
   else ok();
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 12. 触发词不得跨 Skill 重叠
+//
+// 为什么这条要断言：
+//   路由只看 description 里的触发词。两个 Skill 声明同一个词，模型就得在
+//   两者之间猜——猜错时用户看到的是「初始化 SOP」进了已废弃的 v4 入口。
+//   这类问题不会让任何行为测试失败：两个 Skill 各自都「装得上、跑得通」，
+//   错的只是用户说那句话时会落到谁身上。
+//
+//   规则：废弃入口只保留专属触发词（如 sop-init-frontend），
+//   通用词（初始化 SOP / 更新 SOP）归现役入口。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const owner = new Map(); // 触发词（小写） -> 首次声明它的 Skill
+  let parsed = 0;
+  for (const d of skillDirs) {
+    const t = readText(join(kitDir, "skills", d, "SKILL.md")) || "";
+    // 只读 frontmatter——正文里常出现示例用的 description 模板
+    const fm = t.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    if (!fm) { fail(`skills/${d}/SKILL.md 缺少 frontmatter`); continue; }
+    const dm = fm[1].match(/^description:\s*(.+)$/m);
+    if (!dm) { fail(`skills/${d}/SKILL.md frontmatter 缺少 description——路由无从判断`); continue; }
+    const tm = dm[1].match(/触发词[：:]\s*([^。]+)/);
+    const words = tm ? tm[1].split(/[、,，]/).map((w) => w.trim()).filter(Boolean) : [];
+    if (!words.length) { fail(`skills/${d} 的 description 未声明触发词——路由无从判断`); continue; }
+    parsed++;
+    ok();
+    for (const w of words) {
+      const key = w.toLowerCase();
+      if (owner.has(key)) {
+        fail(`触发词「${w}」同时出现在 ${owner.get(key)} 与 ${d}——路由会在两个 Skill 间摇摆；废弃入口只保留专属触发词`);
+      } else {
+        owner.set(key, d);
+      }
+    }
+  }
+  // 零匹配必须出声：解析不到任何触发词时，上面每条都 continue，本检查会静默失效
+  if (parsed === 0 || owner.size === 0) fail("未解析到任何触发词——触发词重叠检查已静默失效");
+  else ok();
+}
+
 // 清理沙箱
-rmSync(sandbox, { recursive: true, force: true });
+rmrf(sandbox);
 
 // ── 输出 ────────────────────────────────────────────────────────────────────
 console.log("── kit 自检 v" + KIT_VERSION + " ──");

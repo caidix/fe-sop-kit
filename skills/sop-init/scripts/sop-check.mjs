@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ==============================================================================
-// sop-check.mjs — SOP 门禁（v5.0）
+// sop-check.mjs — SOP 门禁（v5.1）
 //
 // 检查什么：项目侧 SOP 是否还在正常工作。
 // 不检查什么：业务代码质量（那是 lint / tsc / test 的事）。
@@ -32,8 +32,8 @@ import { join, relative, extname } from "path";
 import { spawnSync } from "child_process";
 import { collectColorDebt, makeColorAllowChecker, globToRegExp, parseDebtNumbers, updateDebtNumbers } from "./lib/scan-lib.mjs";
 
-const KIT_VERSION = "5.0";
-const SCRIPT_VERSION = "5.0";
+const KIT_VERSION = "5.1";
+const SCRIPT_VERSION = "5.1";
 const cwd = process.cwd();
 const args = new Set(process.argv.slice(2));
 const STRICT = args.has("--strict");
@@ -176,7 +176,7 @@ if (existsSync(v4RulesDir)) {
 // CodeBuddy 两种布局都合法：
 //   扁平   .codebuddy/rules/baseline.mdc
 //   目录   .codebuddy/rules/<name>/RULE.mdc
-// 且项目常按自己的习惯命名目录（my-baseline / ticket-auction-baseline 等），
+// 且项目常按自己的习惯命名目录（my-baseline / <项目名>-baseline 等），
 // 所以目录形式只要求它确实是常驻（alwaysApply: true）。
 const residentRules = rulesFiles.filter((f) => /alwaysApply:\s*true/.test(readText(rulePath(f))));
 if (hasEntry && residentRules.length === 0) {
@@ -330,7 +330,7 @@ if (!budgetsOff) {
   // 预算只管**常驻层**（alwaysApply: true）。
   // 按需加载的文件（alwaysApply: false）不进预算——它们的体量不影响上下文成本，
   // 用总量预算去卡它们只会产生无意义的告警，训练团队忽略告警。
-  // 这正是 v4.x 的教训：air-chat 的 rules 曾达 49K，
+  // 这正是 v4.x 的教训：某项目的 rules 曾达 49K，
   // 其中绝大部分是「按需查阅」的内容，被当成"超预算"报出来，最后被显式接受——
   // 接受了的告警就等于没有告警。
   let residentChars = 0;
@@ -410,7 +410,7 @@ if (checks.hardcodedColor !== false) {
 // 关键判断：它们必须和色值走同一套基线机制。
 //
 // 曾经的假设是「数量少、清理快，不值得开豁免口子」——
-// 但 air-chat 实测 console 84 处、any 49 处，一点都不少，
+// 但在一个中大型 React 项目上实测 console 84 处、any 49 处，一点都不少，
 // 而且 any 的清理需要逐处改类型，远不是「清理快」。
 // 于是 --strict 下这些存量全部阻断 → CI 永远红 →
 // 团队只能关掉检查 → 回到 v4「检查形同虚设」。
@@ -470,7 +470,7 @@ if (checks.maxFileLines !== false) {
 //   v5.0 的缺陷：gen-rules 从 scan.json 渲染 debt.mdc（一次性快照），
 //   sop-check --refresh 只更新 baseline.json，从不回头改 debt.mdc。
 //   于是代码改了、基线自动收敛了，账本却永远停在生成那一刻——
-//   air-chat 实测账本写 87 处 console，门禁实测 84 处，差 3 处。
+//   实测账本写 87 处 console，门禁实测 84 处，差 3 处。
 //
 //   为什么这必须判 FAIL 而不是 WARN：
 //   一个会骗人的账本比没有账本更糟。人和 AI 都会拿它当判断依据
@@ -637,7 +637,7 @@ if (!hasVerifySkill && checks.requireVerify !== false) {
 // ── 10. 存量基线 ────────────────────────────────────────────────────────────
 // 设计意图：**存量不阻断，新增才阻断**。
 //
-// 为什么需要它：v4.x 的教训——air-chat 的 rules 达 49K，门禁持续告警，
+// 为什么需要它：v4.x 的教训——某项目的 rules 达 49K，门禁持续告警，
 // 团队最终在 AGENTS.md 里写「sop-check 体量 WARN 属已知接受项」。
 // 接受了的告警就等于没有告警，最后连真问题一起被忽略。
 //
@@ -650,7 +650,7 @@ if (!hasVerifySkill && checks.requireVerify !== false) {
 //
 // 为什么必须全覆盖（而不是只管色值）：
 //   曾经的假设是「console/any 数量少、清理快，不值得开豁免口子」——
-//   但 air-chat 实测 console 84 处、any 49 处，一点都不少，
+//   但在一个中大型 React 项目上实测 console 84 处、any 49 处，一点都不少，
 //   而且 any 的清理要逐处改类型，远不是「清理快」。
 //   结果 --strict 下这些存量全部阻断 → CI 永远红 →
 //   团队只能关掉检查 → 回到 v4「检查形同虚设」。
@@ -675,7 +675,7 @@ const limit2 = Number.isFinite(projectCfg.maxWarningsPerCheck) ? projectCfg.maxW
 // 全局 core.excludesFile），不自己解析 .gitignore——漏判的后果正是这里要防的。
 const baselineIgnored = isGitIgnored(baselinePath);
 if (baselineIgnored) {
-  fail("[存量债] .sop/baseline.json 被 .gitignore 忽略了——基线是团队共享的存量契约，不是本地缓存。它不入库，CI 全新检出就拿不到基线，所有存量裸报（air-chat 实测 133 处色值 + 84 处 console + 49 处 any），--strict 永远红，团队最终只能关掉检查。请在 .gitignore 里排除该文件（.sop/scan.json 可以继续忽略）。");
+  fail("[存量债] .sop/baseline.json 被 .gitignore 忽略了——基线是团队共享的存量契约，不是本地缓存。它不入库，CI 全新检出就拿不到基线，所有存量裸报（实测 133 处色值 + 84 处 console + 49 处 any），--strict 永远红，团队最终只能关掉检查。请在 .gitignore 里排除该文件（.sop/scan.json 可以继续忽略）。");
   metrics.baselineIgnored = true;
 }
 

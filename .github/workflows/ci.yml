@@ -4,11 +4,11 @@
 #   这个 kit 教别人「检查不被自动执行等于没有检查」——
 #   那它自己的检查就不能只靠人记得手动敲。
 #
-#   真实教训：air-chat 有严格 ESLint，同步 kit 的门禁脚本时
+#   真实教训：一个接入严格 ESLint 的项目在同步 kit 的门禁脚本时
 #   抓出了 kit 里 3 处死变量（rulesTotal / limit / 多余转义）。
 #   那 3 处问题在 kit 里存在了很久没被发现——
 #   因为 kit 自己既没有 lint 配置，也没有 CI，
-#   117 项自检全靠手动跑。
+#   自检曾长期只靠手动运行。
 #
 #   换句话说：kit 当时正在教别人「接 CI」，自己却没接。
 #
@@ -56,6 +56,27 @@ jobs:
       - name: 自检（行为测试 + 静态卫生）
         run: npm test
 
+      # ── 入库完整性（硬门）──
+      # npm test 里已有「必需文件必须已入库」检查，但它的范围是 kit 自己认定的清单。
+      # 这里用 git 自己的口径再兜一层：CI 检出后工作树必须完全干净。
+      #
+      # 为什么要单独一步：自检读的是工作树，别人拿到的是提交。
+      # 曾在工作树里出现过「已改的 gen-rules.mjs import 了一个从未入库的模块」，
+      # 本地自检全绿，因为文件就在磁盘上；一旦提交，仓库就是坏的。
+      # 这条门保证「测的东西」和「交付的东西」是同一份。
+      - name: 入库完整性（工作树必须干净）
+        run: |
+          status="$(git status --porcelain)"
+          if [ -n "$status" ]; then
+            echo "❌ 工作树不干净——CI 检出后不应存在任何未提交改动："
+            echo "$status"
+            echo ""
+            echo "说明：有文件只存在于磁盘、从未入库。"
+            echo "本地自检读工作树，所以照样全绿；但提交出去的仓库缺这些文件。"
+            exit 1
+          fi
+          echo "✔ 工作树干净，所有被测文件都已入库"
+
       # ── 安装器冒烟测试 ──
       # 自检里已经跑了 install.sh 的真实执行（沙箱 HOME），
       # 但那只在有 Git Bash 的环境里跑。CI 是 Linux，
@@ -65,6 +86,7 @@ jobs:
           export HOME="$RUNNER_TEMP/fakehome"
           mkdir -p "$HOME"
           bash scripts/install.sh --all
+          test -d "$HOME/.workbuddy/skills/sop-mode" || { echo "❌ sop-mode 未安装"; exit 1; }
           test -d "$HOME/.workbuddy/skills/sop-work" || { echo "❌ sop-work 未安装"; exit 1; }
           test -d "$HOME/.workbuddy/skills/sop-init" || { echo "❌ sop-init 未安装"; exit 1; }
           test -d "$HOME/.workbuddy/skills/sop-verify" || { echo "❌ sop-verify 未安装"; exit 1; }
