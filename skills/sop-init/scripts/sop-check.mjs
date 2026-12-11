@@ -383,10 +383,52 @@ const stylePaths = allFiles
   .map((p) => ({ p, rel: rel(p) }))
   .filter(({ rel: r }) => srcDirs.some((d) => r === d || r.startsWith(d + "/")) && !isIgnored(r));
 
+// ── 扫描范围守卫 ────────────────────────────────────────────────────────────
+//
+// 「一个文件都没扫到」与「扫到了但没有违规」产生的数字**都是 0**，
+// 但它们是两件完全不同的事。不加守卫的后果（隔离探针实测）：
+//
+//   srcDirs 配错一次（src → app）→ console/any 实测 0
+//   → 0 低于基线 → 基线**自动收敛**到 0
+//   → 第五轮新增的账本同步把它写进 debt.mdc：「console.*：0 处」
+//   → 基线与账本同时被清零，只有手动 --refresh 才能恢复。
+//
+// 这正是本 kit 反复警告的形态：检查看起来在跑，实际什么都没扫。
+// 而且比「静默漏报」更糟——它会把已经清出来的存量契约主动销毁。
+//
+// 因此：依赖文件集合为空的指标一律视为**不可测**（current = null），
+// 与「该项检查未启用」同等对待——基线不比较、不收敛、不写进账本。
+const noCodeFiles = codePaths.length === 0;
+const noStyleFiles = stylePaths.length === 0;
+const noSourceFiles = noCodeFiles && noStyleFiles;
+metrics.scanSrcDirs = srcDirs;
+metrics.scanCodeFiles = codePaths.length;
+metrics.scanStyleFiles = stylePaths.length;
+metrics.scanEmpty = noSourceFiles;
+
+if (noSourceFiles) {
+  warn(
+    `[代码熵] 未匹配到任何源文件（srcDirs=${srcDirs.join(", ")}）——` +
+    "所有存量指标均**不可测**，本轮不会比较也不会收敛基线。" +
+    "请核对 sop.config.json 的 srcDirs / ignore，否则这些检查形同未启用。"
+  );
+} else if (noCodeFiles) {
+  // 有样式文件但没有代码文件：色值仍可测（样式层），但 console/any/超长文件不可测。
+  warn(
+    `[代码熵] 未匹配到任何代码文件（srcDirs=${srcDirs.join(", ")}）——` +
+    "console / any / 超长文件三项**不可测**，本轮不会比较也不会收敛其基线。"
+  );
+}
+
+// 「可测」是所有存量指标的统一口径——账本校验、基线对比、refresh 三处共用。
+// 不可测一律返回 null，与「检查未启用」同等对待。
+//
+// 为什么必须集中定义：三处各判一次必然分叉，而分叉的后果是
+// 「账本判它不可测（跳过）、基线判它是 0（收敛）」——正是本缺陷本身。
+const colorMeasurable = () => !noSourceFiles;
+const codeMeasurable = () => !noCodeFiles;
+
 if (checks.hardcodedColor !== false) {
-  if (codePaths.length === 0 && stylePaths.length === 0) {
-    warn(`[代码熵] 已启用但未匹配到任何源文件（srcDirs=${srcDirs.join(", ")}）——请核对 sop.config.json，否则本项检查形同未启用。`);
-  }
   const allowChecker = makeColorAllowChecker({
     paths: projectCfg.colorAllowPaths || [],
     values: projectCfg.colorAllowValues || [],
@@ -511,12 +553,14 @@ function evalDebtDoc() {
 
   // 只校验「文档里确实写了数字」的项。
   // 文档没写某个数字（比如项目关了 any 检查）→ 无从校验，跳过。
+  // 不可测（扫描范围为空）同样跳过：拿一个「什么都没扫到」的 0 去判账本不一致，
+  // 会把真实账本判成「比现实乐观」，逼人去 --refresh——而 refresh 写下的正是那个 0。
   const actual = {
-    styleColorCount: colorDebtNow ? colorDebtNow.style.length : null,
-    codeColorCount: colorDebtNow ? colorDebtNow.code.length : null,
-    totalColorCount: colorDebtNow ? colorDebtNow.total : null,
-    consoleCount: checks.consoleLog !== false ? metrics.consoleCount : null,
-    anyCount: checks.anyType !== false ? metrics.anyCount : null,
+    styleColorCount: colorDebtNow && colorMeasurable() ? colorDebtNow.style.length : null,
+    codeColorCount: colorDebtNow && colorMeasurable() ? colorDebtNow.code.length : null,
+    totalColorCount: colorDebtNow && colorMeasurable() ? colorDebtNow.total : null,
+    consoleCount: checks.consoleLog !== false && codeMeasurable() ? metrics.consoleCount : null,
+    anyCount: checks.anyType !== false && codeMeasurable() ? metrics.anyCount : null,
   };
 
   const stale = [];
@@ -753,7 +797,7 @@ function buildMetrics() {
       key: "totalColorCount",
       label: "硬编码色值",
       unit: "处",
-      current: colorDebtNow ? colorDebtNow.total : null,
+      current: colorDebtNow && colorMeasurable() ? colorDebtNow.total : null,
       hint: "改用设计 token；同一色值出现 ≥2 次必须提升为 token。",
       detail: () => {
         if (!colorDebtNow) return [];
@@ -769,7 +813,7 @@ function buildMetrics() {
       key: "consoleCount",
       label: "console 残留",
       unit: "处",
-      current: checks.consoleLog !== false ? metrics.consoleCount : null,
+      current: checks.consoleLog !== false && codeMeasurable() ? metrics.consoleCount : null,
       hint: "提交前用统一 logger 或移除。",
       detail: () => [],
     },
@@ -777,7 +821,7 @@ function buildMetrics() {
       key: "anyCount",
       label: "any 类型",
       unit: "处",
-      current: checks.anyType !== false ? metrics.anyCount : null,
+      current: checks.anyType !== false && codeMeasurable() ? metrics.anyCount : null,
       hint: "用具体类型或 unknown + 收窄替代。",
       detail: () => [],
     },
@@ -785,7 +829,7 @@ function buildMetrics() {
       key: "oversizedCount",
       label: "超长文件",
       unit: "个",
-      current: checks.maxFileLines !== false ? metrics.oversizedCount : null,
+      current: checks.maxFileLines !== false && codeMeasurable() ? metrics.oversizedCount : null,
       hint: "超过行数上限应拆分。",
       detail: () => oversizedList.slice(0, limit2).map((x) => `  ↳ ${x}`),
     },
@@ -966,13 +1010,28 @@ if (REFRESH) {
   const debt = colorDebtNow || collectColorDebt(codePaths, stylePaths, (r, v) => isIgnored(r) || allowChecker(r, v), readText);
   // 基线覆盖全部可量化存量——与对比/收敛环节共用同一张指标表，
   // 保证三处口径完全一致（否则会出现「基线里有、对比时找不到」的错位）。
+  //
+  // 不可测的项**保留原基线值**，绝不写 0：
+  //   refresh 是「人工确认过」的动作，但配错 srcDirs 时人并不会意识到
+  //   自己确认的是「一个文件都没扫到」。此时写 0 = 用一次手滑摧毁整份存量契约，
+  //   而账本会被同步成「0 处」——读者从此以为这块是干净的。
+  //   保留原值至少让下一次正常跑门禁时还能拿回真实基线。
+  const keepOr = (measurable, key, now) =>
+    measurable ? now : (readBaselineValue(key) ?? 0);
+  const unmeasurable = [];
+  if (!colorMeasurable()) unmeasurable.push("硬编码色值");
+  if (!codeMeasurable()) {
+    if (checks.consoleLog !== false) unmeasurable.push("console 残留");
+    if (checks.anyType !== false) unmeasurable.push("any 类型");
+    if (checks.maxFileLines !== false) unmeasurable.push("超长文件");
+  }
   const b = {
-    totalColorCount: debt.total,
-    styleColorCount: debt.style.length,
-    codeColorCount: debt.code.length,
-    consoleCount: checks.consoleLog !== false ? metrics.consoleCount : 0,
-    anyCount: checks.anyType !== false ? metrics.anyCount : 0,
-    oversizedCount: checks.maxFileLines !== false ? metrics.oversizedCount : 0,
+    totalColorCount: keepOr(colorMeasurable(), "totalColorCount", debt.total),
+    styleColorCount: keepOr(colorMeasurable(), "styleColorCount", debt.style.length),
+    codeColorCount: keepOr(colorMeasurable(), "codeColorCount", debt.code.length),
+    consoleCount: checks.consoleLog !== false ? keepOr(codeMeasurable(), "consoleCount", metrics.consoleCount) : 0,
+    anyCount: checks.anyType !== false ? keepOr(codeMeasurable(), "anyCount", metrics.anyCount) : 0,
+    oversizedCount: checks.maxFileLines !== false ? keepOr(codeMeasurable(), "oversizedCount", metrics.oversizedCount) : 0,
     refreshedAt: new Date().toISOString(),
   };
   const dir = join(cwd, ".sop");
@@ -992,6 +1051,19 @@ if (REFRESH) {
     metrics.baselineRefreshed = true;
     metrics.baselineRefreshTotal = b.totalColorCount;
 
+    // 不可测告警必须在抑制过滤**之后**再 push。
+    //
+    // 踩坑：这条 warn 的文案里含「console 残留」，而上面的 kept 过滤器
+    // 正是按这些关键词抑制存量告警的——先 push 会被整条删掉，
+    // 于是用户跑完 refresh 看不到任何「本次什么都没确认」的提示。
+    // 这类「提示被自己的抑制规则吃掉」的错误，静默且极易复发。
+    if (unmeasurable.length) {
+      warn(
+        `[存量债] ${unmeasurable.join("、")} 本轮不可测（未匹配到源文件），` +
+        "基线**保留原值**、账本不写入 0。请先修好 srcDirs 再重新 --refresh。"
+      );
+    }
+
     // 同步 debt.mdc 账本。
     //
     // 为什么必须在这里同步（而不是只更新 baseline.json）：
@@ -1006,13 +1078,33 @@ if (REFRESH) {
     //
     // 与自动收敛共用 syncDebtDoc —— 两处各写一套必然分叉，
     // 而分叉的后果正是这个缺陷本身：一条路径同步了、另一条没有。
+    //
+    // 不可测的字段用 only 排除，账本保留原值：
+    //   b 里不可测项存的是「原基线值」（见上方 keepOr），但它不是本轮实测结果，
+    //   写进账本等于把「上次扫到的数」重新盖章成「这次扫到的数」。
+    //   不可测时该字段一律不动——账本里没有这个数字，
+    //   第 6.5 节本就会因 actual 为 null 而跳过它，不会误判。
+    //
+    // 全部可测时不传 opts：保持 --refresh 的原行为（全字段 + 允许补区块）——
+    // 「账本缺区块」是真实缺口，refresh 的职责正是把它补上。
+    const refreshOnly = [];
+    if (!colorMeasurable()) {
+      // 色值三项要么全同步要么全跳过：只同步分项会与 total 自相矛盾。
+    } else {
+      refreshOnly.push("styleColorCount", "codeColorCount", "totalColorCount");
+    }
+    if (codeMeasurable()) {
+      if (checks.consoleLog !== false) refreshOnly.push("consoleCount");
+      if (checks.anyType !== false) refreshOnly.push("anyCount");
+    }
+    const allMeasurable = colorMeasurable() && codeMeasurable();
     const syncRes = syncDebtDoc({
       styleColorCount: b.styleColorCount,
       codeColorCount: b.codeColorCount,
       totalColorCount: b.totalColorCount,
       consoleCount: b.consoleCount,
       anyCount: b.anyCount,
-    });
+    }, allMeasurable ? undefined : { only: refreshOnly });
     const debtDocFile = syncRes.file;
     const debtDocUpdated = syncRes.updated;
     metrics.debtDocUpdated = debtDocUpdated;

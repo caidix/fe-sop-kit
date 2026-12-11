@@ -1407,6 +1407,259 @@ resetRules();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 8b-4. 扫描范围为空（srcDirs 配错 / monorepo）**不得**当成「0 处」
+//
+// 背景：「一个文件都没扫到」与「扫到了但没有违规」产生的数字都是 0，
+// 但它们是两件完全不同的事。旧实现把两者混为一谈，后果是**不可逆的**：
+//
+//   srcDirs 配错一次（src → app）
+//   → console/any 实测 0 → 低于基线 → 基线**自动收敛**到 0
+//   → 8b-3 刚加的账本同步把它写进 debt.mdc：「console.*：0 处」
+//   → 基线与账本同时被清零，只有手动 --refresh 才能恢复。
+//
+// 隔离探针实测确认：配错后 baseline.json 从 console 3 / any 2 变成 0 / 0，
+// debt.mdc 同步变成「0 处」，且 console/any **没有任何告警**（只有色值那条响了）。
+//
+// 「检查看起来在跑，实际什么都没扫」正是本 kit 反复警告的形态；
+// 而这里比静默漏报更糟——它会主动销毁已经清出来的存量契约。
+//
+// 为什么必须测（而不是只靠门禁里有 warn）：
+//   warn 只说明「我提醒了」，不保证「基线真的没被动」。
+//   本节的断言全部针对**产物**（baseline.json / debt.mdc 的实际内容）。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const empDir = join(tmpdir(), `sop-kit-empty-scope-${process.pid}`);
+  rmrf(empDir);
+  mkdirSync(join(empDir, "src"), { recursive: true });
+  mkdirSync(join(empDir, ".codebuddy", "rules"), { recursive: true });
+  mkdirSync(join(empDir, "scripts", "lib"), { recursive: true });
+  writeFileSync(join(empDir, "package.json"), JSON.stringify({ name: "emp-demo", version: "1.0.0" }), "utf8");
+  writeFileSync(join(empDir, "CODEBUDDY.md"), [
+    "<!-- SOP-KIT-REPO: https://github.com/caidix/fe-sop-kit -->",
+    `<!-- SOP-KIT-COMMIT: ${"0".repeat(40)} -->`,
+    "<!-- SOP-VERSION: 5.1 -->",
+    "", "# 项目指引", "",
+  ].join("\n"), "utf8");
+  writeFileSync(join(empDir, ".codebuddy", "rules", "baseline.mdc"), [
+    "---", "description: 常驻铁律", "alwaysApply: true", "---", "# 铁律", "",
+  ].join("\n"), "utf8");
+  cpSync(join(kitDir, "skills/sop-init/scripts/sop-check.mjs"), join(empDir, "scripts", "sop-check.mjs"));
+  cpSync(join(kitDir, "skills/sop-init/scripts/lib/scan-lib.mjs"), join(empDir, "scripts", "lib", "scan-lib.mjs"));
+  const empChecker = join(empDir, "scripts", "sop-check.mjs");
+  const empDebt = join(empDir, ".codebuddy", "rules", "debt.mdc");
+  const empBase = join(empDir, ".sop", "baseline.json");
+  const empSrc = join(empDir, "src", "a.ts");
+
+  // 带真实违规的源码：3 处 console、2 处 any
+  const REAL_SRC = [
+    "export function f(): void {",
+    '  console.log("a");',
+    '  console.log("b");',
+    '  console.log("c");',
+    "  const v: any = 1;",
+    "  const w: any = 2;",
+    "  void 0;",
+    "}",
+    "",
+  ].join("\n");
+  const LEDGER = [
+    "---", "description: 存量债账本", "alwaysApply: false", "---",
+    "# 存量债账本", "", "## 代码熵", "",
+    "- `console.*`：3 处", "- `any`：2 处", "",
+  ].join("\n");
+
+  const cfg = (srcDirs) => JSON.stringify({
+    kit: { repo: "https://github.com/caidix/fe-sop-kit", branch: "master", commit: "0".repeat(40), checkRemote: false },
+    ...(srcDirs ? { srcDirs } : {}),
+    checks: { requireHook: false, requireVerify: false, requireEnforcement: false },
+  }, null, 2);
+  const gate = (args = ["--json"]) =>
+    JSON.parse(run(process.execPath, [empChecker, ...args], { cwd: empDir }).stdout || "{}");
+  const CONSOLE_RE = /`console\.\*`[：:]\s*(\d+)\s*处/;
+  const ANY_RE = /`any`[：:]\s*(\d+)\s*处/;
+  const docNum = (re) => { const m = re.exec(readText(empDebt)); return m ? Number(m[1]) : null; };
+  const baseNum = (k) => { const b = readJSON(empBase) || {}; return Number(b[k]); };
+
+  // ── 前提：正常 srcDirs 下建立真实基线 ──
+  writeFileSync(join(empDir, "sop.config.json"), cfg(null), "utf8");
+  writeFileSync(empSrc, REAL_SRC, "utf8");
+  writeFileSync(empDebt, LEDGER, "utf8");
+  gate(["--refresh", "--json"]);
+  if (baseNum("consoleCount") !== 3 || baseNum("anyCount") !== 2) {
+    fail(`测试前提不成立：基线 console=${baseNum("consoleCount")} any=${baseNum("anyCount")}，应为 3 / 2`);
+    rmrf(empDir);
+  } else ok();
+
+  // ── (a) 配错 srcDirs 后：基线**不得**被收敛清零 ──
+  writeFileSync(join(empDir, "sop.config.json"), cfg(["app"]), "utf8");
+  const r1 = gate();
+  if (baseNum("consoleCount") !== 3 || baseNum("anyCount") !== 2) {
+    fail(`扫描范围为空却把基线清零了（console=${baseNum("consoleCount")} any=${baseNum("anyCount")}，应为 3 / 2）——配错一次 srcDirs 就永久摧毁存量契约`);
+  } else ok();
+  if (r1.metrics?.baselineConverged) {
+    fail("扫描范围为空却仍触发基线收敛——不可测的 0 被当成了「存量下降」");
+  } else ok();
+  if (!r1.metrics?.scanEmpty) {
+    fail("未标记 scanEmpty——下游无法区分「扫不到」与「真的干净」");
+  } else ok();
+
+  // ── (b) 账本**不得**被同步成 0 ──
+  if (docNum(CONSOLE_RE) !== 3 || docNum(ANY_RE) !== 2) {
+    fail(`扫描范围为空却把账本同步成 0（console=${docNum(CONSOLE_RE)} any=${docNum(ANY_RE)}）——账本从此骗人`);
+  } else ok();
+  if ((r1.metrics?.debtDocConverged || []).length) {
+    fail(`扫描范围为空却仍同步了账本字段：${JSON.stringify(r1.metrics.debtDocConverged)}`);
+  } else ok();
+
+  // ── (c) console / any 必须出声（旧实现只有色值告警）──
+  const scopeWarn = (r1.warns || []).find((w) => /未匹配到任何源文件/.test(w));
+  if (!scopeWarn) {
+    fail("扫描范围为空却没有告警——console/any 静默返回 0，用户以为这两项是干净的");
+  } else ok();
+  if (!/srcDirs=app/.test(scopeWarn)) {
+    fail(`扫描范围告警未写明当前 srcDirs（${scopeWarn.slice(0, 80)}）——用户不知道该改哪里`);
+  } else ok();
+
+  // ── (d) 空扫描下 --refresh 同样不得清零（最危险路径：人工确认的动作）──
+  const r4 = gate(["--refresh", "--json"]);
+  if (baseNum("consoleCount") !== 3 || baseNum("anyCount") !== 2) {
+    fail(`空扫描下 --refresh 把基线写成 0（console=${baseNum("consoleCount")} any=${baseNum("anyCount")}）——用一次手滑摧毁整份存量契约`);
+  } else ok();
+  if (docNum(CONSOLE_RE) !== 3 || docNum(ANY_RE) !== 2) {
+    fail(`空扫描下 --refresh 把账本写成 0（console=${docNum(CONSOLE_RE)} any=${docNum(ANY_RE)}）`);
+  } else ok();
+  // 必须检查 **refresh 那一次自己**返回的 warns：告警不跨进程保留，
+  // 下一次普通门禁里不可能看到这条（第一版就是这么写的，断言恒假）。
+  if (!(r4.warns || []).some((w) => /不可测/.test(w) && /保留原值/.test(w))) {
+    fail("空扫描下 --refresh 未说明「基线保留原值」——用户不知道自己刚跑的那次 refresh 什么都没确认");
+  } else ok();
+
+  // ── (e) 恢复正确 srcDirs 后，基线与账本必须**原样可用** ──
+  // 这是整条修复的最终目的：配错不造成不可逆损伤。
+  writeFileSync(join(empDir, "sop.config.json"), cfg(null), "utf8");
+  const r5 = gate();
+  if (r5.metrics?.consoleCount !== 3 || r5.metrics?.anyCount !== 2) {
+    fail(`恢复 srcDirs 后指标不对（console=${r5.metrics?.consoleCount} any=${r5.metrics?.anyCount}，应为 3 / 2）`);
+  } else ok();
+  if ((r5.fails || []).some((f) => /存量债账本/.test(f))) {
+    fail("恢复 srcDirs 后账本被判不一致——基线与账本必须原样可用");
+  } else ok();
+
+  // ── (f) 有样式文件但无代码文件：console/any 不可测，但色值仍可测 ──
+  // 这条区分「全空」与「部分空」，避免守卫过度：不能因为 codePaths 为空
+  // 就把样式层的色值存量也一并放过。
+  const cssDir = join(empDir, "src", "styles");
+  mkdirSync(cssDir, { recursive: true });
+  writeFileSync(join(cssDir, "app.css"), ".a { color: #ff0000; }\n", "utf8");
+  rmrf(empSrc);   // 删掉唯一的代码文件 → codePaths 为空，stylePaths 非空
+  const r6 = gate();
+  if (r6.metrics?.scanEmpty) {
+    fail("有样式文件却判为完全空扫描——守卫过度，样式层色值存量会被一并放过");
+  } else ok();
+  if (!r6.metrics?.scanCodeFiles === false && r6.metrics?.scanCodeFiles !== 0) {
+    fail(`scanCodeFiles 应为 0，实际 ${r6.metrics?.scanCodeFiles}`);
+  } else ok();
+  if (!(r6.warns || []).some((w) => /未匹配到任何代码文件/.test(w))) {
+    fail("无代码文件时未告警——console/any 静默返回 0");
+  } else ok();
+  if (baseNum("consoleCount") !== 3 || baseNum("anyCount") !== 2) {
+    fail(`无代码文件却把 console/any 基线清零（console=${baseNum("consoleCount")} any=${baseNum("anyCount")}）`);
+  } else ok();
+
+  rmrf(empDir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 8b-5. scan-repo / gen-rules 的空扫描守卫
+//
+// 门禁侧（8b-4）修好后，扫描器侧必须同步——
+// 扫描器的结论会渲染进 debt.mdc，两处分叉会让账本与门禁互相矛盾。
+//
+// 旧实现的致命之处：全 0 时 renderDebtSections 返回**空串**，
+// gen-rules 又是 `if (debtNumbers) push`，于是账本里**连区块都没有**。
+// 读者看到一份没有「代码熵」章节的账本，只会认为这块是干净的——
+// 正是 kit 自己强调的「漏项比数字错更危险」。
+// ═══════════════════════════════════════════════════════════════════════════
+{
+  const scDir = join(tmpdir(), `sop-kit-scan-empty-${process.pid}`);
+  rmrf(scDir);
+  mkdirSync(join(scDir, "src"), { recursive: true });
+  writeFileSync(join(scDir, "package.json"), JSON.stringify({
+    name: "scan-empty", version: "1.0.0",
+    dependencies: { react: "^19.0.0" },
+  }), "utf8");
+  writeFileSync(join(scDir, "sop.config.json"), JSON.stringify({
+    kit: { checkRemote: false },
+    srcDirs: ["app"],   // 配错：真实代码在 src/
+    checks: { requireHook: false, requireVerify: false, requireEnforcement: false },
+  }, null, 2), "utf8");
+  writeFileSync(join(scDir, "src", "a.tsx"), [
+    'import { useState } from "react";',
+    "export function A() {",
+    "  const [n] = useState(0);",
+    '  console.log("x");',
+    "  const v: any = 1;",
+    "  return <div style={{ color: \"#ff0000\" }}>{n}{v}</div>;",
+    "}",
+    "",
+  ].join("\n"), "utf8");
+
+  const scScan = run(process.execPath, [join(kitDir, "skills/sop-init/scripts/scan-repo.mjs")], { cwd: scDir });
+  if (scScan.status !== 0) {
+    fail(`scan-repo 在空扫描样本上失败：${((scScan.stdout || "") + (scScan.stderr || "")).slice(0, 200)}`);
+  } else ok();
+
+  const facts = readJSON(join(scDir, ".sop", "scan.json")) || {};
+  // (a) scan.json 必须记录扫描范围，供 gen-rules 与门禁消费
+  if (!facts.scanScope || facts.scanScope.empty !== true) {
+    fail(`scan.json 未标记 scanScope.empty（${JSON.stringify(facts.scanScope)}）——gen-rules 无从得知「什么都没扫到」`);
+  } else ok();
+  if (!Array.isArray(facts.scanScope?.srcDirs) || !facts.scanScope.srcDirs.includes("app")) {
+    fail(`scanScope.srcDirs 未记录实际配置（${JSON.stringify(facts.scanScope?.srcDirs)}）`);
+  } else ok();
+
+  // (b) 人类可读输出必须出声——否则那行「console 0」会被当成「已经清干净了」
+  if (!/未匹配到任何源文件/.test(scScan.stdout || "")) {
+    fail("scan-repo 空扫描时未在输出中告警——「console 0」会被读成「已经干净」");
+  } else ok();
+
+  // (c) gen-rules 生成的账本必须写明不可信，而不是静默省略区块
+  const scGen = run(process.execPath, [join(kitDir, "skills/sop-init/scripts/gen-rules.mjs")], { cwd: scDir });
+  if (scGen.status !== 0) {
+    fail(`gen-rules 在空扫描样本上失败：${((scGen.stdout || "") + (scGen.stderr || "")).slice(0, 200)}`);
+  } else ok();
+  const genDebt = readText(join(scDir, ".codebuddy", "rules", "debt.mdc"));
+  if (!/不可信/.test(genDebt)) {
+    fail("gen-rules 生成的账本未标注「存量数字不可信」——全 0 时区块被静默省略，读者以为这块是干净的");
+  } else ok();
+  if (!/srcDirs=app/.test(genDebt)) {
+    fail("账本未写明当前 srcDirs——读者不知道该改哪里");
+  } else ok();
+
+  // (d) 反向：扫描范围正常时**不得**出现这段警告（守卫不能误伤）
+  writeFileSync(join(scDir, "sop.config.json"), JSON.stringify({
+    kit: { checkRemote: false },
+    checks: { requireHook: false, requireVerify: false, requireEnforcement: false },
+  }, null, 2), "utf8");
+  rmrf(join(scDir, ".sop"));
+  rmrf(join(scDir, ".codebuddy"));
+  run(process.execPath, [join(kitDir, "skills/sop-init/scripts/scan-repo.mjs")], { cwd: scDir });
+  const okGen = run(process.execPath, [join(kitDir, "skills/sop-init/scripts/gen-rules.mjs")], { cwd: scDir });
+  const okDebt = readText(join(scDir, ".codebuddy", "rules", "debt.mdc"));
+  if (/不可信/.test(okDebt)) {
+    fail("扫描范围正常却仍标注「不可信」——守卫误伤，会让真实告警被习惯性忽略");
+  } else ok();
+  if (!/console\.\*`[：:]\s*1\s*处/.test(okDebt)) {
+    fail(`扫描范围正常时账本未记录真实的 console 存量（应 1 处）：${okDebt.slice(0, 300)}`);
+  } else ok();
+  if (okGen.status !== 0) {
+    fail(`gen-rules 在正常样本上失败：${((okGen.stdout || "") + (okGen.stderr || "")).slice(0, 200)}`);
+  } else ok();
+
+  rmrf(scDir);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 8c. 基线必须入库（否则 CI 永远红）
 //
 // 背景：.sop/ 里有两个文件，性质完全不同——

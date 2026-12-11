@@ -328,7 +328,34 @@ const debtNumbers = renderDebtSections({
 }, scan.debt.repeatColors);
 // 全空时不要 push 空串——那会让最终输出多出一个空行，
 // 与 v5.0 之前的输出产生无意义的差异（diff 噪声）。
+//
+// 但「全空」有两种截然不同的成因，必须区别对待：
+//   ① 扫到了文件、确实没有违规 → 账本不需要数字区块，读者理解为「干净」，正确。
+//   ② 一个文件都没扫到（srcDirs 配错 / monorepo）→ 数字区块缺失，
+//      读者同样理解为「干净」，但这是**假的**。
+//   漏项比数字错更危险：数字错读者会怀疑，漏项读者根本不知道有这回事。
+//   因此情况 ② 必须在账本里写明「未扫描到任何源文件」，而不是静默省略。
+const scanEmpty = !!(scan.scanScope && scan.scanScope.empty);
+const scanNoCode = !!(scan.scanScope && scan.scanScope.noCodeFiles);
 if (debtNumbers) debtLines.push(debtNumbers);
+if (scanEmpty) {
+  debtLines.push("## ⚠️ 存量数字不可信");
+  debtLines.push("");
+  debtLines.push(`> 本次扫描**未匹配到任何源文件**（\`srcDirs=${(scan.scanScope.srcDirs || []).join(", ")}\`）。`);
+  debtLines.push(">");
+  debtLines.push("> 上面没有任何存量区块，**不是因为代码干净，而是因为什么都没扫到**。");
+  debtLines.push("> 请核对 `sop.config.json` 的 `srcDirs` / `ignore` 后重新运行 `scan-repo.mjs`。");
+  debtLines.push("> monorepo 项目需要显式配置，例如 `\"srcDirs\": [\"packages/*/src\"]`。");
+  debtLines.push("");
+} else if (scanNoCode && (scan.debt.consoleCount === 0 && scan.debt.anyCount === 0)) {
+  // 有样式文件但没有代码文件：console/any 的 0 同样不可信。
+  debtLines.push("## ⚠️ 部分存量数字不可信");
+  debtLines.push("");
+  debtLines.push(`> 未匹配到任何**代码**文件（\`srcDirs=${(scan.scanScope.srcDirs || []).join(", ")}\`）。`);
+  debtLines.push(">");
+  debtLines.push("> `console.*` / `any` 的 0 不代表干净——这两项依赖代码文件，本轮不可测。");
+  debtLines.push("");
+}
 if (scan.debt.oversizedFiles.length) {
   debtLines.push("## 超长文件");
   debtLines.push("");

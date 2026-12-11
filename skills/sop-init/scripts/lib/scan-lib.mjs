@@ -369,8 +369,11 @@ export function updateDebtNumbers(text, d, opts = {}) {
     i++;
   }
 
-  const needColor = d.totalColorCount > 0;
-  const needEntropy = d.consoleCount > 0 || d.anyCount > 0;
+  // needX 必须尊重 only：不在 only 里的字段**不是本轮实测结果**，
+  // 不能拿它的值去决定「要不要补区块」——否则会用保留的旧值补出一个新区块，
+  // 等于把「上次扫到的数」盖章成「这次扫到的数」。
+  const needColor = on("totalColorCount") && d.totalColorCount > 0;
+  const needEntropy = (on("consoleCount") && d.consoleCount > 0) || (on("anyCount") && d.anyCount > 0);
 
   // ── 情况 2：区块标题在，但内容行不在 → 就地填进那个区块 ──
   //

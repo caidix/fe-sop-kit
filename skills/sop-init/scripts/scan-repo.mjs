@@ -61,6 +61,7 @@ const facts = {
   ci: {},
   codeStyle: {},
   debt: {},
+  scanScope: {},
   repo: {},
 };
 
@@ -392,6 +393,28 @@ const scopedStyleFiles = styleFiles.filter((f) => {
   return inSrcScope(r) && !isIgnored(r);
 });
 
+// ── 扫描范围守卫 ────────────────────────────────────────────────────────────
+//
+// 「一个文件都没扫到」与「扫到了但没有违规」产生的数字**都是 0**，
+// 但它们是两件完全不同的事。
+//
+// 旧实现没有任何守卫：srcDirs 配错（src → app）时本脚本静默产出全 0 的 facts，
+// gen-rules 照抄进 debt.mdc —— 而全 0 时 renderDebtSections 返回**空串**，
+// gen-rules 又是 `if (debtNumbers) push`，于是账本里**连区块都没有**。
+// 读者看到一份没有「代码熵」章节的账本，只会认为这块是干净的。
+// 这正是 kit 反复强调的「漏项比数字错更危险：数字错读者会怀疑，漏项读者根本不知道」。
+//
+// 门禁侧（sop-check.mjs）已同步修好，两处口径必须一致——
+// 扫描器的结论会渲染进账本，门禁的结论决定放不放行。
+const scanEmpty = scopedCodeFiles.length === 0 && scopedStyleFiles.length === 0;
+facts.scanScope = {
+  srcDirs,
+  codeFiles: scopedCodeFiles.length,
+  styleFiles: scopedStyleFiles.length,
+  empty: scanEmpty,
+  noCodeFiles: scopedCodeFiles.length === 0,
+};
+
 const colorAllowChecker = makeColorAllowChecker({
   paths: projectCfg.colorAllowPaths || [],
   values: projectCfg.colorAllowValues || [],
@@ -500,8 +523,7 @@ if (jsonOnly) {
   process.stdout.write(JSON.stringify(facts, null, 2));
 } else {
   const L = [];
-  L.push("── scan-repo 扫描结果 " + "─".repeat(48));
-  L.push(`框架      ${facts.framework.category} ${facts.framework.name} ${facts.framework.version} / 构建 ${facts.framework.buildTool || "(未识别)"}`);
+  L.push("── scan-repo 扫描结果 " + "─".repeat(48));  L.push(`框架      ${facts.framework.category} ${facts.framework.name} ${facts.framework.version} / 构建 ${facts.framework.buildTool || "(未识别)"}`);
   L.push(`路由      ${facts.router.mechanism || "(未识别)"}`);
   L.push(`状态      ${facts.state.libraries.join(", ") || "(无)"}`);
   L.push(`样式      ${facts.style.solution || "(无)"} | token 层：${facts.tokens.hasTokenLayer ? facts.tokens.source : "无"}`);
@@ -512,6 +534,18 @@ if (jsonOnly) {
   L.push(`存量债    裸色值 ${facts.debt.totalColorCount}（样式 ${facts.debt.styleColorCount} / 代码 ${facts.debt.codeColorCount}）| console ${facts.debt.consoleCount} | any ${facts.debt.anyCount}`);
   L.push(`代码风格  ${facts.codeStyle.declaration} | ${facts.codeStyle.exportStyle} | ${facts.codeStyle.propsStyle}（样本 ${facts.codeStyle.sampleCount}）`);
   L.push("─".repeat(64));
+  // 扫描范围为空必须出声——否则上面那行「console 0」会被当成「已经清干净了」。
+  if (facts.scanScope.empty) {
+    L.push("");
+    L.push(`⚠️  未匹配到任何源文件（srcDirs=${facts.scanScope.srcDirs.join(", ")}）`);
+    L.push("    上面所有存量数字都是「什么都没扫到」，不是「已经干净」。");
+    L.push("    请核对 sop.config.json 的 srcDirs / ignore 后重新扫描。");
+    L.push("    本次生成的 debt.mdc 不含存量区块——读者会误以为这块是干净的。");
+  } else if (facts.scanScope.noCodeFiles) {
+    L.push("");
+    L.push(`⚠️  未匹配到任何代码文件（srcDirs=${facts.scanScope.srcDirs.join(", ")}）`);
+    L.push("    console / any 两项不可测，请核对 srcDirs。");
+  }
   L.push(`已写入 ${rel(outPath)}`);
   console.log(L.join("\n"));
 }
